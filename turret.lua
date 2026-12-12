@@ -15,11 +15,9 @@
 --   Signal 5 : Aviation Radar (Plane Radar)
 --
 -- Controls:
---   [F]       Toggle SAFE / ARMED
---   [W]       Whitelist nearest Lidar-spotted player
---   [I]       Invert Pitch sign (+1 / -1)
---   [Up/Down] Adjust Mount Y offset +-0.5
---   [X]       Stop (cease fire)
+--   [F] Toggle SAFE / ARMED
+--   [W] Whitelist nearest Lidar-spotted player
+--   [X] Stop (cease fire & return to home position)
 -- ============================================================================
 
 local FIRE_PIN        = 1
@@ -199,7 +197,7 @@ logLine(string.format("=== TURRET v8 (TRUE 10Hz + FULL-AUTO FIRELOOP + 3D CBC) |
   turretPos.x, turretPos.y, turretPos.z, MUZZLE_BPT, #lidars, radar and "OK" or "NO", whitelistCount()))
 logLine("tick dt mode arm fire | cmdY cmdP ticks leadS | pos(x,y,z) vel(vx,vy,vz) d | est(ex,ey,ez) | lScans rPl")
 
--- ---------- Math & Ballistics ----------
+-- ---------- Math, Quaternions (for physical ship-mounted turret!) & Ballistics ----------
 local function clamp(v, lo, hi)
   if v < lo then return lo elseif v > hi then return hi end
   return v
@@ -211,8 +209,27 @@ local function wrap360(deg)
   return deg
 end
 
-local function angleDiff(a, b)
-  return (a - b + 180.0) % 360.0 - 180.0
+local function quatRotate(q, v)
+  local qx, qy, qz, qw = q.x, q.y, q.z, q.w
+  local tx = 2 * (qy * v.z - qz * v.y)
+  local ty = 2 * (qz * v.x - qx * v.z)
+  local tz = 2 * (qx * v.y - qy * v.x)
+  return {
+    x = v.x + qw * tx + (qy * tz - qz * ty),
+    y = v.y + qw * ty + (qz * tx - qx * tz),
+    z = v.z + qw * tz + (qx * ty - qy * tx),
+  }
+end
+
+local function quatRotateInv(q, v)
+  return quatRotate({ x = -q.x, y = -q.y, z = -q.z, w = q.w }, v)
+end
+
+local onShip = (ship ~= nil and ship.isOnShip ~= nil and ship.isOnShip())
+local shipQuat = { x = 0, y = 0, z = 0, w = 1 }
+if onShip and ship.getState then
+  local okS, st0 = pcall(ship.getState)
+  if okS and st0 and st0.orientation then shipQuat = st0.orientation end
 end
 
 -- EXACT 3D-collinear barrel-tip + CBC discrete-tick drag & gravity solver!
@@ -281,8 +298,24 @@ local function computeBallisticAim(tx, ty, tz, vx, vy, vz)
   hDist = math.max(0.1, math.sqrt(dx*dx + dz*dz))
   pitchDeg, ticks = solveCbcPitchAndTicks(hDist, dy)
 
-  local yawDeg = wrap360(math.deg(math.atan2(dz, dx)) + 90.0 + YAW_OFFSET_DEG)
-  pitchDeg     = clamp(PITCH_SIGN * pitchDeg, MIN_PITCH_DEG, MAX_PITCH_DEG)
+  -- If turret is mounted on a physical ship (Sable/Aeronautics), convert aim vector to ship-local frame!
+  local yawDeg
+  if onShip then
+    local pRad = math.rad(pitchDeg)
+    local hUnit = math.max(1e-5, math.sqrt(dx*dx + dz*dz))
+    local aimWorld = {
+      x = (dx / hUnit) * math.cos(pRad),
+      y = math.sin(pRad),
+      z = (dz / hUnit) * math.cos(pRad),
+    }
+    local aimLoc = quatRotateInv(shipQuat, aimWorld)
+    local locH   = math.max(1e-4, math.sqrt(aimLoc.x*aimLoc.x + aimLoc.z*aimLoc.z))
+    yawDeg   = wrap360(math.deg(math.atan2(aimLoc.z, aimLoc.x)) + 90.0 + YAW_OFFSET_DEG)
+    pitchDeg = clamp(PITCH_SIGN * math.deg(math.atan2(aimLoc.y, locH)), MIN_PITCH_DEG, MAX_PITCH_DEG)
+  else
+    yawDeg   = wrap360(math.deg(math.atan2(dz, dx)) + 90.0 + YAW_OFFSET_DEG)
+    pitchDeg = clamp(PITCH_SIGN * pitchDeg, MIN_PITCH_DEG, MAX_PITCH_DEG)
+  end
   return yawDeg, pitchDeg, math.sqrt(hDist*hDist + dy*dy), ticks, leadSec, px, py, pz
 end
 
@@ -407,9 +440,28 @@ local function makeLidarWorker(entry)
   end
 end
 
--- ---------- Fast 20 Hz Aviation Radar Scanner (with Alpha-Beta Velocity!) ----------
+-- ---------- Fast 20 Hz Aviation Radar + Physical Ship Pose Updater ----------
 local function radarLoop()
   while state.running do
+    -- If mounted on a physical ship, update live turret world pos & ship orientation!
+    if onShip then
+      if ship.getState then
+        local okS, st = pcall(ship.getState)
+        if okS and st and st.orientation then
+          shipQuat = st.orientation
+        end
+      end
+      if radar and radar.getPosition then
+        local okP, rp = pcall(radar.getPosition)
+        if okP and type(rp) == "table" and rp.x then
+          local offW = quatRotate(shipQuat, { x = MOUNT_OFF_X, y = MOUNT_OFF_Y, z = MOUNT_OFF_Z })
+          turretPos.x = rp.x + offW.x
+          turretPos.y = rp.y + offW.y
+          turretPos.z = rp.z + offW.z
+        end
+      end
+    end
+
     if radar and radar.getTracks then
       local ok, tracks = pcall(radar.getTracks)
       if not ok then
@@ -576,10 +628,10 @@ local function controlLoop()
     if tick % 5 == 0 then
       term.clear()
       term.setCursorPos(1, 1)
-      print("=== HYBRID TURRET v8 (10Hz AUTO) ===")
+      print("=== HYBRID TURRET v9 (FINAL) ===")
       print(("Safety: %-6s | Mode: %s"):format(state.armed and "ARMED" or "SAFE", state.mode))
-      print(("dt: %.2fs | V0: %.1f b/t | WL: %d"):format(loopDt, MUZZLE_BPT, whitelistCount()))
-      print(("Mount: %.1f, %.1f, %.1f | P:%+.0f"):format(turretPos.x, turretPos.y, turretPos.z, PITCH_SIGN))
+      print(("dt: %.2fs | %s | WL: %d"):format(loopDt, onShip and "SHIP-STAB" or "STATIC", whitelistCount()))
+      print(("Mount: %.1f, %.1f, %.1f"):format(turretPos.x, turretPos.y, turretPos.z))
       print("-----------------------------------")
       if aimTarget then
         local who = aimTarget.name and ("PLAYER " .. aimTarget.name) or ("RADAR " .. tostring(aimTarget.id):sub(1, 8))
@@ -592,7 +644,7 @@ local function controlLoop()
         print("Tgt: scanning...")
       end
       print("Info: " .. state.lastMsg:sub(1, 38))
-      print("[F]Arm [W]WL [-/=]V0 [Up/Dn]Y [X]Off")
+      print("[F]Safe/Arm  [W]Whitelist  [X]Stop")
     end
   end
 end
@@ -609,21 +661,6 @@ local function keyLoop()
       if not state.armed then ceaseFire() end
       state.lastMsg = state.armed and "WEAPON ARMED!" or "WEAPON SAFE"
       logLine("SAFETY -> " .. (state.armed and "ARMED" or "SAFE"))
-    elseif key == keys.i then
-      PITCH_SIGN = -PITCH_SIGN
-      state.lastMsg = string.format("Pitch sign -> %+.0f", PITCH_SIGN)
-    elseif key == keys.up then
-      turretPos.y = turretPos.y + 0.5
-      state.lastMsg = string.format("Mount Y -> %.1f", turretPos.y)
-    elseif key == keys.down then
-      turretPos.y = turretPos.y - 0.5
-      state.lastMsg = string.format("Mount Y -> %.1f", turretPos.y)
-    elseif key == keys.minus then
-      MUZZLE_BPT = math.max(1.5, MUZZLE_BPT - 0.25)
-      state.lastMsg = string.format("Muzzle V0 -> %.2f b/t", MUZZLE_BPT)
-    elseif key == keys.equals then
-      MUZZLE_BPT = math.min(8.0, MUZZLE_BPT + 0.25)
-      state.lastMsg = string.format("Muzzle V0 -> %.2f b/t", MUZZLE_BPT)
     elseif key == keys.w then
       local nearest = nil
       for _, lp in pairs(state.lidarPlayers) do
@@ -661,10 +698,13 @@ end
 
 local ok, err = pcall(parallel.waitForAny, table.unpack(tasks))
 ceaseFire()
+-- Return barrel to standard home position on shutdown!
+pcall(yawCtrl.setAngle, HOME_YAW_DEG)
+pcall(pitchCtrl.setAngle, HOME_PITCH_DEG)
 if logFile then logFile.close() end
 
 term.setTextColor(colors.yellow)
-print("\nTurret stopped (CEASE FIRE).")
+print("\nTurret stopped (CEASE FIRE + HOME POSE).")
 if not ok and err ~= "Terminated" then
   printError("Error: " .. tostring(err))
 end
