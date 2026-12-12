@@ -268,7 +268,7 @@ local function computeBallisticAim(tx, ty, tz, vx, vy, vz)
     pitchDeg, ticks = solveCbcPitchAndTicks(hDist, dy)
     leadSec = (ticks / 20.0) + LEAD_LATENCY
     px = tx + (vx or 0) * leadSec
-    py = (ty + TARGET_AIM_Y) + effVy * leadSec
+    py = (ty + TARGET_AIM_Y) + clamp(effVy * leadSec, -3.0, 3.0)
     pz = tz + (vz or 0) * leadSec
   end
 
