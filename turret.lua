@@ -1,61 +1,59 @@
 -- ============================================================================
--- turret.lua (v1) — Compact Hybrid Autocannon Turret (3 Lidars + Plane Radar)
---                   + Nickname Whitelist (Lidar ID verification before firing!)
---                   + Ballistic Lead & Gravity Compensation
---                   + Failsafe Auto-Ceasefire on Exit
+-- turret.lua (v4) — Ultra-Smooth Hybrid Autocannon Turret
+--                   + 3 PARALLEL Max-Spec Lidars (64m, 90deg, 4096 rays each!)
+--                   + Alpha-Beta Smooth Velocity Tracker (zero twitching!)
+--                   + True Velocity-Scaled Ballistic Lead + Gravity Drop
+--                   + Hybrid Lidar (ID+Fire) + Plane Radar (Long-Range Track)
 --
--- Exact Connections on Electrical Computer (CCE):
---   right    : Auto Yaw Controller (Create: Radar)
---   top      : Auto Pitch Controller (Create: Radar)
---   Signal 1 : Fire Controller (Create: Radar)
+-- Connections on Electrical Computer (CCE):
+--   right    : Auto Yaw Controller
+--   top      : Auto Pitch Controller
+--   Signal 1 : Fire Controller
 --   Signal 2 : Center Lidar (forward)
---   Signal 3 : Left Lidar (left of cannon)
---   Signal 4 : Right Lidar (right of cannon)
---   Signal 5 : Aviation Radar (Plane Radar, forward)
+--   Signal 3 : Left Lidar
+--   Signal 4 : Right Lidar
+--   Signal 5 : Aviation Radar (Plane Radar)
 --
--- CLI Usage:
---   turret                   -- run turret
---   turret pos <x> <y> <z>   -- save turret cannon mount coords (if no radar)
---   turret add <nickname>    -- add player to whitelist
---   turret del <nickname>    -- remove player from whitelist
---   turret list              -- show whitelist
---
--- In-Run Controls:
---   [F]       Toggle SAFE / ARMED (fire enable)
---   [W]       Add nearest Lidar-spotted player to whitelist
---   [I]       Invert Pitch sign (+1 / -1) if aiming opposite vertically
---   [Up/Down] Adjust Mount Y offset +-0.5 block live
---   [X]       Emergency stop (cease fire)
+-- Controls:
+--   [F]       Toggle SAFE / ARMED
+--   [W]       Whitelist nearest Lidar-spotted player
+--   [I]       Invert Pitch sign (+1 / -1)
+--   [Up/Down] Adjust Mount Y offset +-0.5
+--   [X]       Stop (cease fire)
 -- ============================================================================
 
 local FIRE_PIN        = 1
-local LIDAR_PINS      = { 2, 3, 4 } -- Center, Left, Right
+local LIDAR_PINS      = { 2, 3, 4 }
 local RADAR_PIN       = 5
 local YAW_SIDE        = "right"
 local PITCH_SIDE      = "top"
 
 -- Cannon mount offset relative to Aviation Radar block
--- (Aviation Radar is 1 block to the right (+X) and ~2 blocks below the barrel pivot)
 local MOUNT_OFF_X     = -1.0
 local MOUNT_OFF_Y     = 2.0
 local MOUNT_OFF_Z     = 0.0
-local YAW_OFFSET_DEG  = 180.0 -- Create: Radar 0 deg = South (+Z)
+local YAW_OFFSET_DEG  = 180.0
 
--- Autocannon ballistics & lead prediction (real CBC autocannon: ~75 m/s, low gravity ~2.0 m/s^2!)
-local MUZZLE_SPEED    = 75.0 -- CBC autocannon projectile speed (~3.75 blocks/tick)
-local GRAVITY         = 2.0  -- real CBC autocannon gravity (~0.005 blocks/tick^2)
-local LEAD_LATENCY    = 0.10 -- compensates sensor + fire-controller tick latency
-local PITCH_SIGN      = 1.0  -- toggle live with [I] if pitch is inverted
-local TARGET_AIM_Y    = 1.05 -- aim at player chest height (feet + 1.05)
-local AIM_TOL_DEG     = 5.0  -- fire when barrel is within +-5 deg of target
+-- Lidar MAXIMUM settings (Create: Propulsion hard limits)
+local LIDAR_MAX_RANGE = 64.0
+local LIDAR_MAX_ANGLE = 90.0
+local LIDAR_MAX_RAYS  = 4096
+
+-- Calibrated CBC Autocannon Ballistics
+local MUZZLE_SPEED    = 60.0 -- effective avg projectile speed (blocks/sec)
+local GRAVITY         = 2.0  -- real CBC autocannon gravity (blocks/sec^2)
+local LEAD_LATENCY    = 0.08 -- sensor + fire-controller latency compensation
+local PITCH_SIGN      = 1.0
+local TARGET_AIM_Y    = 1.05 -- player chest height (feet + 1.05)
+local AIM_TOL_DEG     = 5.5
 local MIN_PITCH_DEG   = -45.0
 local MAX_PITCH_DEG   = 75.0
-local LIDAR_TTL       = 1.4
+local LIDAR_TTL       = 1.5
 local WHITELIST_FILE  = "whitelist.txt"
 local POS_FILE        = "turret_pos.txt"
 
--- ---------- Whitelist Management ----------
-local whitelist = {} -- lower(name) -> originalName
+-- ---------- Whitelist ----------
+local whitelist = {}
 
 local function loadWhitelist()
   whitelist = {}
@@ -66,9 +64,7 @@ local function loadWhitelist()
     local line = f.readLine()
     if not line then break end
     local clean = line:match("^%s*(.-)%s*$")
-    if clean ~= "" then
-      whitelist[string.lower(clean)] = clean
-    end
+    if clean ~= "" then whitelist[string.lower(clean)] = clean end
   end
   f.close()
 end
@@ -76,9 +72,7 @@ end
 local function saveWhitelist()
   local f = fs.open(WHITELIST_FILE, "w")
   if not f then return end
-  for _, orig in pairs(whitelist) do
-    f.writeLine(orig)
-  end
+  for _, orig in pairs(whitelist) do f.writeLine(orig) end
   f.close()
 end
 
@@ -95,7 +89,6 @@ end
 
 loadWhitelist()
 
--- Handle CLI subcommands: turret pos / add / del / list
 local args = { ... }
 if args[1] == "pos" and tonumber(args[2]) and tonumber(args[3]) and tonumber(args[4]) then
   local f = fs.open(POS_FILE, "w")
@@ -118,10 +111,7 @@ elseif args[1] == "del" and args[2] then
 elseif args[1] == "list" then
   print("=== WHITELIST ===")
   local c = 0
-  for _, orig in pairs(whitelist) do
-    print(" - " .. orig)
-    c = c + 1
-  end
+  for _, orig in pairs(whitelist) do print(" - " .. orig); c = c + 1 end
   if c == 0 then print(" (empty)") end
   return
 end
@@ -129,29 +119,19 @@ end
 -- ---------- Peripherals ----------
 local yawCtrl   = peripheral.wrap(YAW_SIDE)
 local pitchCtrl = peripheral.wrap(PITCH_SIDE)
-if not yawCtrl or not yawCtrl.setAngle then
-  error("Auto Yaw Controller not found on '" .. YAW_SIDE .. "'!")
-end
-if not pitchCtrl or not pitchCtrl.setAngle then
-  error("Auto Pitch Controller not found on '" .. PITCH_SIDE .. "'!")
-end
-if not cee then
-  error("Missing 'cee' API (Electrical Computer required).")
-end
+if not yawCtrl or not yawCtrl.setAngle then error("Auto Yaw Controller not found on '" .. YAW_SIDE .. "'!") end
+if not pitchCtrl or not pitchCtrl.setAngle then error("Auto Pitch Controller not found on '" .. PITCH_SIDE .. "'!") end
+if not cee then error("Missing 'cee' API (Electrical Computer required).") end
 
 local fireCtrl = (cee.hasPeripheral(FIRE_PIN) and cee.getPeripheral(FIRE_PIN))
               or peripheral.find("create_radar:fire_controller")
 
--- Auto-detect Aviation Radar on RADAR_PIN or any other pin 1..11
 local radar = cee.hasPeripheral(RADAR_PIN) and cee.getPeripheral(RADAR_PIN) or nil
 if not radar then
   for pin = 1, 11 do
     if cee.hasPeripheral(pin) then
       local p = cee.getPeripheral(pin)
-      if p and p.getTracks then
-        radar = p
-        break
-      end
+      if p and p.getTracks then radar = p; break end
     end
   end
 end
@@ -165,21 +145,14 @@ for _, pin in ipairs(LIDAR_PINS) do
     end
   end
 end
+if #lidars == 0 then error("No Lidars found on Signal pins 2, 3, 4!") end
 
-if #lidars == 0 then
-  error("No Lidars found on Signal pins 2, 3, 4!")
-end
-
--- Read turret world position: 1) Aviation Radar, 2) saved turret_pos.txt, 3) GPS
+-- Turret world position
 local turretPos = nil
 if radar and radar.getPosition then
   local okP, rp = pcall(radar.getPosition)
   if okP and type(rp) == "table" and rp.x then
-    turretPos = {
-      x = rp.x + MOUNT_OFF_X,
-      y = rp.y + MOUNT_OFF_Y,
-      z = rp.z + MOUNT_OFF_Z,
-    }
+    turretPos = { x = rp.x + MOUNT_OFF_X, y = rp.y + MOUNT_OFF_Y, z = rp.z + MOUNT_OFF_Z }
   end
 end
 if not turretPos and fs.exists(POS_FILE) then
@@ -193,13 +166,7 @@ if not turretPos and fs.exists(POS_FILE) then
     end
   end
 end
-if not turretPos and gps then
-  local gx, gy, gz = gps.locate(1.0)
-  if gx then turretPos = { x = gx, y = gy + 1.0, z = gz } end
-end
-if not turretPos then
-  turretPos = { x = 0, y = 4, z = 0 }
-end
+if not turretPos then turretPos = { x = 0, y = 4, z = 0 } end
 
 local function ceaseFire()
   if not fireCtrl then return end
@@ -216,48 +183,13 @@ end
 
 ceaseFire()
 
--- ---------- Logger (turret.log) ----------
+-- ---------- Logger ----------
 local logFile = fs.open("turret.log", "w")
 local function logLine(s)
-  if logFile then
-    logFile.writeLine(s)
-    logFile.flush()
-  end
+  if logFile then logFile.writeLine(s); logFile.flush() end
 end
-
--- Dump ALL adjacent sides and CEE pins 1..11 for full diagnostics
-local adjInfo = {}
-for _, side in ipairs(peripheral.getNames()) do
-  adjInfo[#adjInfo + 1] = side .. "=" .. tostring(peripheral.getType(side))
-end
-logLine("ADJACENT: " .. table.concat(adjInfo, ", "))
-if cee then
-  local pinInfo = {}
-  for pin = 1, 11 do
-    local okH, has = pcall(cee.hasPeripheral, pin)
-    if okH and has then
-      local okT, pt = pcall(cee.getPeripheralType, pin)
-      pinInfo[#pinInfo + 1] = ("pin%d=%s"):format(pin, tostring(pt))
-    end
-  end
-  logLine("CEE_PINS: " .. table.concat(pinInfo, ", "))
-end
-
-local function listMethods(p)
-  if type(p) ~= "table" then return "nil" end
-  local m = {}
-  for k, _ in pairs(p) do m[#m + 1] = tostring(k) end
-  table.sort(m)
-  return table.concat(m, ",")
-end
-
-logLine("YAW_M: " .. listMethods(yawCtrl))
-logLine("PITCH_M: " .. listMethods(pitchCtrl))
-logLine("FIRE_M: " .. listMethods(fireCtrl))
-logLine("RADAR_M: " .. listMethods(radar))
-logLine(string.format("=== TURRET v1-DIAG | pos=(%.1f,%.1f,%.1f) | lidars=%d | radar=%s | fire=%s | wl=%d ===",
-  turretPos.x, turretPos.y, turretPos.z, #lidars,
-  radar and "OK" or "NO", fireCtrl and "OK" or "NO", whitelistCount()))
+logLine(string.format("=== TURRET v4 (3x4096 PARALLEL + SMOOTH LEAD) | pos=(%.1f,%.1f,%.1f) | lidars=%d | radar=%s | wl=%d ===",
+  turretPos.x, turretPos.y, turretPos.z, #lidars, radar and "OK" or "NO", whitelistCount()))
 
 -- ---------- Math & Ballistics ----------
 local function clamp(v, lo, hi)
@@ -272,12 +204,11 @@ local function wrap360(deg)
 end
 
 local function angleDiff(a, b)
-  local d = (a - b + 180.0) % 360.0 - 180.0
-  return d
+  return (a - b + 180.0) % 360.0 - 180.0
 end
 
 local function computeBallisticAim(tx, ty, tz, vx, vy, vz)
-  -- Three-pass iterative ballistic lead + latency + gravity drop for CBC autocannon
+  -- 3-pass iterative velocity-proportional lead + gravity drop
   local px, py, pz = tx, ty + TARGET_AIM_Y, tz
   local dx, dy, dz, hDist, dist
   for _ = 1, 3 do
@@ -298,7 +229,6 @@ local function computeBallisticAim(tx, ty, tz, vx, vy, vz)
   dz = pz - turretPos.z
   hDist = math.max(0.1, math.sqrt(dx*dx + dz*dz))
 
-  -- Exact Create: Radar AutoYawController convention
   local yawDeg   = wrap360(math.deg(math.atan2(dz, dx)) + 90.0 + YAW_OFFSET_DEG)
   local pitchDeg = clamp(PITCH_SIGN * math.deg(math.atan2(dy, hDist)), MIN_PITCH_DEG, MAX_PITCH_DEG)
   return yawDeg, pitchDeg, math.sqrt(hDist*hDist + dy*dy)
@@ -307,13 +237,15 @@ end
 -- ---------- Shared State ----------
 local state = {
   running       = true,
-  armed         = (whitelistCount() > 0), -- starts SAFE if whitelist is empty so it won't shoot you!
-  mode          = "IDLE",                 -- "IDLE" | "TRACK_RADAR" | "ENGAGE_LIDAR"
+  armed         = (whitelistCount() > 0),
+  mode          = "IDLE",
   firing        = false,
-  lidarPlayers  = {},                     -- name -> { name, x, y, z, vx, vy, vz, seenAt, dist }
-  radarPlayers  = {},                     -- list of { id, x, y, z, vx, vy, vz, dist, friendly }
-  safeRadarIds  = {},                     -- radarId -> expiresAt (matched to a whitelisted player)
+  lidarPlayers  = {}, -- name -> Alpha-Beta track { name, x, y, z, vx, vy, vz, seenAt, dist }
+  radarTracks   = {}, -- id   -> Alpha-Beta track { id, x, y, z, vx, vy, vz, seenAt, dist, friendly }
+  safeRadarIds  = {},
   activeTarget  = nil,
+  smoothYaw     = nil,
+  smoothPitch   = nil,
   cmdYaw        = 0.0,
   cmdPitch      = 0.0,
   curYaw        = 0.0,
@@ -322,21 +254,67 @@ local state = {
   lidarErr      = "",
   radarTracksN  = 0,
   radarErr      = "",
-  aimErr        = "",
-  lastMsg       = (whitelistCount() == 0) and "Whitelist empty -> SAFE! Press [W] then [F]" or "Ready",
+  lastMsg       = (whitelistCount() == 0) and "Whitelist empty -> SAFE! [W] then [F]" or "Ready",
 }
 
--- ---------- Coroutine 1: Ultra-Fast 3-Lidar Player Scanner ----------
-local function lidarLoop()
-  local idx = 1
-  while state.running do
-    local entry = lidars[idx]
-    idx = (idx % #lidars) + 1
-    if entry and entry.p then
+-- Alpha-Beta Filter Update (silky smooth position + TRUE blocks/sec velocity!)
+local function updateTrack(tbl, key, mx, my, mz, now, extra)
+  local tr = tbl[key]
+  local dx0, dy0, dz0 = mx - turretPos.x, my - turretPos.y, mz - turretPos.z
+  local dist = math.sqrt(dx0*dx0 + dy0*dy0 + dz0*dz0)
+
+  if not tr or (now - tr.seenAt) > 1.2 then
+    tr = {
+      x = mx, y = my, z = mz,
+      vx = 0.0, vy = 0.0, vz = 0.0,
+      seenAt = now,
+      dist = dist,
+    }
+    if extra then for k, v in pairs(extra) do tr[k] = v end end
+    tbl[key] = tr
+    return tr
+  end
+
+  local dt = now - tr.seenAt
+  if dt >= 0.04 then
+    -- Predict forward
+    local predX = tr.x + tr.vx * dt
+    local predY = tr.y + tr.vy * dt
+    local predZ = tr.z + tr.vz * dt
+    -- Residual
+    local rx = mx - predX
+    local ry = my - predY
+    local rz = mz - predZ
+    -- Alpha-Beta gains (snappy position, smooth jitter-free velocity!)
+    local alpha = 0.65
+    local beta  = 0.35
+    tr.x  = predX + alpha * rx
+    tr.y  = predY + alpha * ry
+    tr.z  = predZ + alpha * rz
+    tr.vx = clamp(tr.vx + (beta / dt) * rx, -35.0, 35.0)
+    tr.vy = clamp(tr.vy + (beta / dt) * ry, -25.0, 25.0)
+    tr.vz = clamp(tr.vz + (beta / dt) * rz, -35.0, 35.0)
+    tr.seenAt = now
+  else
+    -- Same-tick hit from another Lidar: average position gently without corrupting velocity!
+    tr.x = tr.x * 0.5 + mx * 0.5
+    tr.y = tr.y * 0.5 + my * 0.5
+    tr.z = tr.z * 0.5 + mz * 0.5
+  end
+
+  tr.dist = dist
+  if extra then for k, v in pairs(extra) do tr[k] = v end end
+  return tr
+end
+
+-- ---------- Parallel Max-Spec 4096-Ray Lidar Worker (1 Coroutine PER Lidar!) ----------
+local function makeLidarWorker(entry)
+  return function()
+    while state.running do
       local ok, hits = pcall(entry.p.scan, {
-        range      = 64.0,
-        angle      = 90.0,
-        rays       = 256, -- 2x faster scan cadence for rapid tracking!
+        range      = LIDAR_MAX_RANGE,
+        angle      = LIDAR_MAX_ANGLE,
+        rays       = LIDAR_MAX_RAYS,
         players    = true,
         entities   = false,
         blocks     = true,
@@ -348,52 +326,34 @@ local function lidarLoop()
       })
       if not ok then
         state.lidarErr = "pin" .. entry.pin .. ":" .. tostring(hits)
+        sleep(0.10)
       elseif type(hits) == "table" then
         state.lidarScans = state.lidarScans + 1
         local now = os.clock()
-        local seenThisScan = {}
+        local seen = {}
         for i = 1, #hits do
           local h = hits[i]
           if h.entity and h.entity.position then
             local et = string.lower(tostring(h.entity.type or ""))
             if tostring(h.type or "") == "player" or et == "minecraft:player" then
               local name = tostring(h.entity.name or "")
-              if name ~= "" and not seenThisScan[name] then
-                seenThisScan[name] = true
+              if name ~= "" and not seen[name] then
+                seen[name] = true
                 local ep = h.entity.position
-                local ex, ey, ez = ep.x or 0, ep.y or 0, ep.z or 0
-                local prev = state.lidarPlayers[name]
-                local vx, vy, vz = 0, 0, 0
-                if prev then
-                  local dt = now - prev.seenAt
-                  if dt > 0.04 and dt < 1.2 then
-                    local rawVx = clamp((ex - prev.x) / dt, -35, 35)
-                    local rawVy = clamp((ey - prev.y) / dt, -25, 25)
-                    local rawVz = clamp((ez - prev.z) / dt, -35, 35)
-                    vx = prev.vx * 0.25 + rawVx * 0.75
-                    vy = prev.vy * 0.25 + rawVy * 0.75
-                    vz = prev.vz * 0.25 + rawVz * 0.75
-                  end
-                end
-                local dx, dy, dz = ex - turretPos.x, ey - turretPos.y, ez - turretPos.z
-                state.lidarPlayers[name] = {
-                  name   = name,
-                  x      = ex, y = ey, z = ez,
-                  vx     = vx, vy = vy, vz = vz,
-                  dist   = math.sqrt(dx*dx + dy*dy + dz*dz),
-                  seenAt = now,
-                }
+                updateTrack(state.lidarPlayers, name, ep.x or 0, ep.y or 0, ep.z or 0, now, { name = name })
               end
             end
           end
         end
+        sleep(0.05)
+      else
+        sleep(0.05)
       end
     end
-    sleep(0.05)
   end
 end
 
--- ---------- Coroutine 2: Fast 20 Hz Aviation Radar Scanner ----------
+-- ---------- Fast 20 Hz Aviation Radar Scanner (with Alpha-Beta Velocity!) ----------
 local function radarLoop()
   while state.running do
     if radar and radar.getTracks then
@@ -402,192 +362,187 @@ local function radarLoop()
         state.radarErr = tostring(tracks)
       elseif type(tracks) == "table" then
         state.radarTracksN = #tracks
-        local list = {}
+        local now = os.clock()
+        local alive = {}
         for _, t in ipairs(tracks) do
           local cat = string.upper(tostring(t.category or ""))
           local et  = string.lower(tostring(t.entityType or ""))
           if (cat == "PLAYER" or et == "minecraft:player") and t.position then
-            local tx, ty, tz = t.position.x or 0, t.position.y or 0, t.position.z or 0
-            local dx, dy, dz = tx - turretPos.x, ty - turretPos.y, tz - turretPos.z
-            list[#list + 1] = {
-              id       = tostring(t.id or ""),
-              x        = tx, y = ty, z = tz,
-              vx       = t.velocity and (t.velocity.x or 0) or 0,
-              vy       = t.velocity and (t.velocity.y or 0) or 0,
-              vz       = t.velocity and (t.velocity.z or 0) or 0,
-              dist     = math.sqrt(dx*dx + dy*dy + dz*dz),
-              friendly = (t.friendly == true),
-            }
+            local tid = tostring(t.id or "")
+            if tid ~= "" then
+              alive[tid] = true
+              updateTrack(
+                state.radarTracks, tid,
+                t.position.x or 0, t.position.y or 0, t.position.z or 0,
+                now, { id = tid, friendly = (t.friendly == true) }
+              )
+            end
           end
         end
-        table.sort(list, function(a, b) return a.dist < b.dist end)
-        state.radarPlayers = list
+        for tid, tr in pairs(state.radarTracks) do
+          if not alive[tid] and (now - tr.seenAt) > 1.0 then
+            state.radarTracks[tid] = nil
+          end
+        end
       end
     end
     sleep(0.05)
   end
 end
 
--- ---------- Coroutine 3: Hybrid Target Selection, Aiming & Fire Control ----------
+-- ---------- Pure 20 Hz Smooth Extrapolation, Aiming & Fire Control ----------
 local function controlLoop()
   local tick = 0
   while state.running do
     tick = tick + 1
     local now = os.clock()
 
-    -- Prune stale Lidar players & tag matching radar IDs for whitelisted players
+    -- Prune stale Lidar players & tag whitelisted radar IDs
     local bestHostileLidar = nil
     for name, lp in pairs(state.lidarPlayers) do
       if (now - lp.seenAt) > LIDAR_TTL then
         state.lidarPlayers[name] = nil
+      elseif isWhitelisted(name) then
+        for tid, rp in pairs(state.radarTracks) do
+          local dx, dz = rp.x - lp.x, rp.z - lp.z
+          if (dx*dx + dz*dz) < 16.0 then
+            state.safeRadarIds[tid] = now + 4.0
+          end
+        end
       else
-        if isWhitelisted(name) then
-          -- Remember matching radar ID as safe for 4 seconds so radar doesn't track whitelisted friends!
-          for _, rp in ipairs(state.radarPlayers) do
-            local dx, dz = rp.x - lp.x, rp.z - lp.z
-            if (dx*dx + dz*dz) < 16.0 and rp.id ~= "" then
-              state.safeRadarIds[rp.id] = now + 4.0
-            end
-          end
-        else
-          -- Enrich Lidar player with exact Aviation Radar velocity if nearby
-          for _, rp in ipairs(state.radarPlayers) do
-            local dx, dz = rp.x - lp.x, rp.z - lp.z
-            if (dx*dx + dz*dz) < 16.0 then
-              lp.vx, lp.vy, lp.vz = rp.vx, rp.vy, rp.vz
-              break
-            end
-          end
-          if not bestHostileLidar or lp.dist < bestHostileLidar.dist then
-            bestHostileLidar = lp
-          end
+        if not bestHostileLidar or lp.dist < bestHostileLidar.dist then
+          bestHostileLidar = lp
         end
       end
     end
 
-    -- Priority 1: Hostile player confirmed by Lidar -> 20 Hz Smooth Extrapolated AIM + FIRE!
+    local aimTarget = nil
+    local wantFire  = false
+
     if bestHostileLidar then
       state.mode = "ENGAGE_LIDAR"
-      state.activeTarget = bestHostileLidar
-      -- Smoothly extrapolate target position between Lidar scans!
-      local age = math.min(0.45, math.max(0.0, now - bestHostileLidar.seenAt))
-      local estX = bestHostileLidar.x + bestHostileLidar.vx * age
-      local estY = bestHostileLidar.y + bestHostileLidar.vy * age
-      local estZ = bestHostileLidar.z + bestHostileLidar.vz * age
-      local yDeg, pDeg = computeBallisticAim(
+      aimTarget  = bestHostileLidar
+      wantFire   = true
+    else
+      -- Fallback to Aviation Radar (TRACK ONLY, NEVER FIRE!)
+      local bestRadar = nil
+      for tid, rp in pairs(state.radarTracks) do
+        local safeUntil = state.safeRadarIds[tid]
+        local isSafe = safeUntil and (now < safeUntil)
+        if not rp.friendly and not isSafe then
+          if not bestRadar or rp.dist < bestRadar.dist then
+            bestRadar = rp
+          end
+        end
+      end
+      if bestRadar then
+        state.mode = "TRACK_RADAR"
+        aimTarget  = bestRadar
+        wantFire   = false
+      else
+        state.mode = "IDLE"
+        state.smoothYaw   = nil
+        state.smoothPitch = nil
+      end
+    end
+
+    state.activeTarget = aimTarget
+
+    if aimTarget then
+      -- Continuous 20 Hz extrapolation between sensor scans (zero stepping!)
+      local age  = clamp(now - aimTarget.seenAt, 0.0, 0.45)
+      local estX = aimTarget.x + aimTarget.vx * age
+      local estY = aimTarget.y + aimTarget.vy * age
+      local estZ = aimTarget.z + aimTarget.vz * age
+
+      local rawYaw, rawPitch = computeBallisticAim(
         estX, estY, estZ,
-        bestHostileLidar.vx, bestHostileLidar.vy, bestHostileLidar.vz
+        aimTarget.vx, aimTarget.vy, aimTarget.vz
       )
-      state.cmdYaw, state.cmdPitch = yDeg, pDeg
-      local okSY, errSY = pcall(yawCtrl.setAngle, yDeg)
-      local okSP, errSP = pcall(pitchCtrl.setAngle, pDeg)
-      if not okSY then state.aimErr = "Y:" .. tostring(errSY) end
-      if not okSP then state.aimErr = "P:" .. tostring(errSP) end
+
+      -- Smooth angular slew filter (eliminates any micro-twitching!)
+      if state.smoothYaw == nil then
+        state.smoothYaw   = rawYaw
+        state.smoothPitch = rawPitch
+      else
+        local dy = angleDiff(rawYaw, state.smoothYaw)
+        state.smoothYaw   = wrap360(state.smoothYaw + dy * 0.55)
+        state.smoothPitch = state.smoothPitch + (rawPitch - state.smoothPitch) * 0.55
+      end
+
+      state.cmdYaw   = state.smoothYaw
+      state.cmdPitch = state.smoothPitch
+      pcall(yawCtrl.setAngle, state.cmdYaw)
+      pcall(pitchCtrl.setAngle, state.cmdPitch)
 
       local okY, curY = pcall(yawCtrl.getAngle)
       local okP, curP = pcall(pitchCtrl.getAngle)
-      state.curYaw   = (okY and type(curY) == "number") and curY or yDeg
-      state.curPitch = (okP and type(curP) == "number") and curP or pDeg
+      state.curYaw   = (okY and type(curY) == "number") and curY or state.cmdYaw
+      state.curPitch = (okP and type(curP) == "number") and curP or state.cmdPitch
 
-      local errY = math.abs(angleDiff(yDeg, state.curYaw))
-      local errP = math.abs(pDeg - state.curPitch)
-
-      if state.armed and errY <= AIM_TOL_DEG and errP <= AIM_TOL_DEG then
-        openFire()
-        state.firing = true
+      if wantFire and state.armed then
+        local errY = math.abs(angleDiff(rawYaw, state.curYaw))
+        local errP = math.abs(rawPitch - state.curPitch)
+        if errY <= AIM_TOL_DEG and errP <= AIM_TOL_DEG then
+          openFire()
+          state.firing = true
+        else
+          ceaseFire()
+          state.firing = false
+        end
       else
         ceaseFire()
         state.firing = false
       end
-
     else
-      -- Priority 2: No hostile on Lidar -> Track closest unverified Aviation Radar player (NO FIRE!)
       ceaseFire()
       state.firing = false
-
-      local bestRadar = nil
-      for _, rp in ipairs(state.radarPlayers) do
-        local safeUntil = state.safeRadarIds[rp.id]
-        local isSafeId = safeUntil and (now < safeUntil)
-        if not rp.friendly and not isSafeId then
-          bestRadar = rp
-          break
-        end
-      end
-
-      if bestRadar then
-        state.mode = "TRACK_RADAR"
-        state.activeTarget = bestRadar
-        local yDeg, pDeg = computeBallisticAim(
-          bestRadar.x, bestRadar.y, bestRadar.z,
-          bestRadar.vx, bestRadar.vy, bestRadar.vz
-        )
-        state.cmdYaw, state.cmdPitch = yDeg, pDeg
-        local okSY, errSY = pcall(yawCtrl.setAngle, yDeg)
-        local okSP, errSP = pcall(pitchCtrl.setAngle, pDeg)
-        if not okSY then state.aimErr = "Y:" .. tostring(errSY) end
-        if not okSP then state.aimErr = "P:" .. tostring(errSP) end
-
-        local okY, curY = pcall(yawCtrl.getAngle)
-        local okP, curP = pcall(pitchCtrl.getAngle)
-        state.curYaw   = (okY and type(curY) == "number") and curY or yDeg
-        state.curPitch = (okP and type(curP) == "number") and curP or pDeg
-      else
-        state.mode = "IDLE"
-        state.activeTarget = nil
-      end
     end
 
-    -- Full diagnostic log (every 4 ticks = 5 Hz, up to 800 ticks)
+    -- Diagnostic log (5 Hz)
     if tick <= 800 and tick % 4 == 0 then
-      local lpNames = {}
-      for nm, lp in pairs(state.lidarPlayers) do
-        lpNames[#lpNames + 1] = string.format("%s(%.1f,%.1f,%.1f v=%.1f,%.1f)", nm, lp.x, lp.y, lp.z, lp.vx, lp.vz)
-      end
       local tStr = "none"
-      if state.activeTarget then
-        local t = state.activeTarget
-        tStr = string.format("%s@(%.1f,%.1f,%.1f) d=%.1f",
-          t.name or ("R:" .. tostring(t.id):sub(1, 6)), t.x, t.y, t.z, t.dist or 0)
+      if aimTarget then
+        tStr = string.format("%s@(%.1f,%.1f,%.1f) v=(%+.1f,%+.1f,%+.1f) d=%.1f",
+          aimTarget.name or ("R:" .. tostring(aimTarget.id):sub(1, 6)),
+          aimTarget.x, aimTarget.y, aimTarget.z,
+          aimTarget.vx, aimTarget.vy, aimTarget.vz, aimTarget.dist or 0)
       end
       logLine(string.format(
-        "t=%03d mode=%-12s arm=%s fire=%s | Y=%.1f/%.1f P=%.1f/%.1f | lScans=%d lPl=[%s] | rAll=%d rPl=%d | tgt=%s | err=[L:%s R:%s A:%s]",
+        "t=%03d %-12s arm=%s fire=%s | Y=%.1f P=%.1f | lScans=%d | %s",
         tick, state.mode, state.armed and "1" or "0", state.firing and "1" or "0",
-        state.curYaw, state.cmdYaw, state.curPitch, state.cmdPitch,
-        state.lidarScans, table.concat(lpNames, ";"),
-        state.radarTracksN, #state.radarPlayers,
-        tStr, state.lidarErr, state.radarErr, state.aimErr
+        state.cmdYaw, state.cmdPitch, state.lidarScans, tStr
       ))
     end
 
-    -- Terminal UI (2 Hz so aiming loop stays blazing fast at 20 Hz!)
+    -- UI (2 Hz)
     if tick % 10 == 0 then
       term.clear()
       term.setCursorPos(1, 1)
-      print("=== HYBRID AUTOCANNON TURRET v3 ===")
+      print("=== HYBRID TURRET v4 (3x4096) ===")
       print(("Safety: %-6s | Mode: %s"):format(state.armed and "ARMED" or "SAFE", state.mode))
-      print(("Lidars: %d | Radar: %s | WL: %d"):format(#lidars, radar and "OK" or "NO", whitelistCount()))
-      print(("Mount: %.1f, %.1f, %.1f | PSign:%+.0f"):format(turretPos.x, turretPos.y, turretPos.z, PITCH_SIGN))
+      print(("Lidars: %d (4096) | Scans: %d | WL: %d"):format(#lidars, state.lidarScans, whitelistCount()))
+      print(("Mount: %.1f, %.1f, %.1f | P:%+.0f"):format(turretPos.x, turretPos.y, turretPos.z, PITCH_SIGN))
       print("-----------------------------------")
-      if state.activeTarget then
-        local t = state.activeTarget
-        local who = t.name and ("PLAYER " .. t.name) or ("RADAR_ID " .. tostring(t.id):sub(1, 8))
-        print(("Target: %s (%.1fm)"):format(who, t.dist or 0))
-        print(("Aim: Y=%.1f/%.1f P=%.1f/%.1f"):format(state.curYaw, state.cmdYaw, state.curPitch, state.cmdPitch))
-        print(("Fire: %s"):format(state.firing and "FIRING!" or (state.mode == "TRACK_RADAR" and "HOLD (WAIT LIDAR ID)" or "HOLD")))
+      if aimTarget then
+        local who = aimTarget.name and ("PLAYER " .. aimTarget.name) or ("RADAR " .. tostring(aimTarget.id):sub(1, 8))
+        local spd = math.sqrt(aimTarget.vx*aimTarget.vx + aimTarget.vz*aimTarget.vz)
+        print(("Tgt: %s (%.1fm, %.1fm/s)"):format(who, aimTarget.dist or 0, spd))
+        print(("Aim: Y=%.1f P=%.1f | %s"):format(
+          state.cmdYaw, state.cmdPitch,
+          state.firing and "FIRING!" or (state.mode == "TRACK_RADAR" and "WAIT LIDAR" or "HOLD")))
       else
-        print("Target: scanning...")
+        print("Tgt: scanning...")
       end
-      print("")
-      print("Info: " .. state.lastMsg:sub(1, 42))
-      print("[F]Arm [W]WL [I]InvP [Up/Dn]Y [X]Stop")
+      print("Info: " .. state.lastMsg:sub(1, 38))
+      print("[F]Arm [W]WL [I]InvP [Up/Dn]Y [X]Off")
     end
 
     sleep(0.05)
   end
 end
 
--- ---------- Coroutine 4: Keyboard Controls ----------
+-- ---------- Keyboard ----------
 local function keyLoop()
   while state.running do
     local _, key = os.pullEvent("key")
@@ -602,7 +557,6 @@ local function keyLoop()
     elseif key == keys.i then
       PITCH_SIGN = -PITCH_SIGN
       state.lastMsg = string.format("Pitch sign -> %+.0f", PITCH_SIGN)
-      logLine("PITCH_SIGN -> " .. tostring(PITCH_SIGN))
     elseif key == keys.up then
       turretPos.y = turretPos.y + 0.5
       state.lastMsg = string.format("Mount Y -> %.1f", turretPos.y)
@@ -610,12 +564,9 @@ local function keyLoop()
       turretPos.y = turretPos.y - 0.5
       state.lastMsg = string.format("Mount Y -> %.1f", turretPos.y)
     elseif key == keys.w then
-      -- Find closest Lidar-spotted player and add to whitelist!
       local nearest = nil
       for _, lp in pairs(state.lidarPlayers) do
-        if not nearest or lp.dist < nearest.dist then
-          nearest = lp
-        end
+        if not nearest or lp.dist < nearest.dist then nearest = lp end
       end
       if nearest and nearest.name then
         whitelist[string.lower(nearest.name)] = nearest.name
@@ -629,7 +580,13 @@ local function keyLoop()
   end
 end
 
-local ok, err = pcall(parallel.waitForAny, lidarLoop, radarLoop, controlLoop, keyLoop)
+-- Launch ALL 3 Lidars in parallel + Radar + Control + Keyboard!
+local tasks = { radarLoop, controlLoop, keyLoop }
+for _, entry in ipairs(lidars) do
+  tasks[#tasks + 1] = makeLidarWorker(entry)
+end
+
+local ok, err = pcall(parallel.waitForAny, table.unpack(tasks))
 ceaseFire()
 if logFile then logFile.close() end
 
