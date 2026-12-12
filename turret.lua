@@ -36,7 +36,7 @@ local PITCH_SIDE      = "top"
 local MOUNT_OFF_X     = 0.0
 local MOUNT_OFF_Y     = 2.0  -- barrel pivot is ~2 blocks above Plane Radar
 local MOUNT_OFF_Z     = 0.0
-local YAW_OFFSET_DEG  = 0.0  -- adjust by 90/180/270 if cannon zero-angle differs
+local YAW_OFFSET_DEG  = 180.0 -- Create: Radar 0 deg = South (+Z), flipped 180 deg!
 
 -- Autocannon ballistics
 local MUZZLE_SPEED    = 80.0 -- blocks/sec (~4 blocks/tick for CBC autocannon)
