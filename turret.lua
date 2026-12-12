@@ -34,19 +34,22 @@ local MOUNT_OFF_Y     = 2.0
 local MOUNT_OFF_Z     = 0.0
 local YAW_OFFSET_DEG  = 180.0
 
--- Lidar settings (3 parallel Lidars = 3072 rays/cycle while keeping 20 Hz aiming!)
+-- Lidar settings (3 parallel Lidars @ 512 rays + 0.15s sleep = 20 updates/s without starving 20 Hz aiming!)
 local LIDAR_MAX_RANGE = 64.0
 local LIDAR_MAX_ANGLE = 90.0
-local LIDAR_MAX_RAYS  = 1024
+local LIDAR_MAX_RAYS  = 512
+local LIDAR_SLEEP     = 0.15
 
--- EXACT CBC 5.11.7 Autocannon Ballistics (from ap_autocannon.json / flak_autocannon.json!)
-local MUZZLE_BPT      = 4.0   -- blocks/tick (~80 m/s for steel autocannon; tweak live with [- / =])
+-- EXACT CBC 5.11.7 Steel Autocannon Ballistics (steel.json + ap_autocannon.json!)
+-- base_speed (3.0) + speed_increase_per_barrel (1.5) * 2 barrels = 6.0 blocks/tick (120 m/s)!
+local MUZZLE_BPT      = 6.0   -- tweak live with [- / =] (4.5 for 1 barrel, 6.0 for 2, 7.5 for 3)
+local BARREL_LEN      = 2.5   -- bullet spawns at muzzle tip (~2.5 blocks ahead of pivot)
 local CBC_GRAVITY     = 0.025 -- exact CBC autocannon gravity (blocks/tick^2)
 local CBC_DRAG        = 0.01  -- exact CBC autocannon linear drag per tick
-local LEAD_LATENCY    = 0.06  -- 1.2-tick sensor + fire-controller latency compensation
+local LEAD_LATENCY    = 0.05  -- 1-tick sensor + fire-controller latency compensation
 local PITCH_SIGN      = 1.0
 local TARGET_AIM_Y    = 0.95  -- player torso center (feet + 0.95)
-local AIM_TOL_DEG     = 4.0   -- tighter fire gate for 90%+ hit rate!
+local AIM_TOL_DEG     = 3.5   -- sniper fire gate (+-3.5 deg)
 local MIN_PITCH_DEG   = -45.0
 local MAX_PITCH_DEG   = 75.0
 local LIDAR_TTL       = 1.4
@@ -189,8 +192,8 @@ local logFile = fs.open("turret.log", "w")
 local function logLine(s)
   if logFile then logFile.writeLine(s); logFile.flush() end
 end
-logLine(string.format("=== TURRET v4 (3x4096 PARALLEL + SMOOTH LEAD) | pos=(%.1f,%.1f,%.1f) | lidars=%d | radar=%s | wl=%d ===",
-  turretPos.x, turretPos.y, turretPos.z, #lidars, radar and "OK" or "NO", whitelistCount()))
+logLine(string.format("=== TURRET v6 (EXACT CBC v0=%.1f b/t + TRUE 20Hz) | pos=(%.1f,%.1f,%.1f) | lidars=%d | radar=%s | wl=%d ===",
+  MUZZLE_BPT, turretPos.x, turretPos.y, turretPos.z, #lidars, radar and "OK" or "NO", whitelistCount()))
 
 -- ---------- Math & Ballistics ----------
 local function clamp(v, lo, hi)
@@ -218,14 +221,16 @@ local function solveCbcPitchAndTicks(hDist, dy)
   local lnK = math.log(k)
   local gd = g / d
 
+  -- Bullet spawns at muzzle tip (BARREL_LEN ahead of pivot)
+  local effDist = math.max(0.5, hDist - BARREL_LEN)
   local pitch = math.atan2(dy, math.max(0.1, hDist))
-  local ticks = math.max(0.5, math.sqrt(hDist*hDist + dy*dy) / v0)
+  local ticks = math.max(0.3, math.sqrt(effDist*effDist + dy*dy) / v0)
 
   for _ = 1, 5 do
     local cosP = math.max(0.15, math.cos(pitch))
-    local arg  = 1.0 - (d * hDist) / (v0 * cosP)
+    local arg  = 1.0 - (d * effDist) / (v0 * cosP)
     if arg <= 0.05 then
-      ticks = math.sqrt(hDist*hDist + dy*dy) / v0
+      ticks = math.sqrt(effDist*effDist + dy*dy) / v0
       break
     end
     ticks = math.log(arg) / lnK
@@ -378,9 +383,9 @@ local function makeLidarWorker(entry)
             end
           end
         end
-        sleep(0.05)
+        sleep(LIDAR_SLEEP)
       else
-        sleep(0.05)
+        sleep(LIDAR_SLEEP)
       end
     end
   end
@@ -426,9 +431,12 @@ end
 -- ---------- Pure 20 Hz Smooth Extrapolation, Aiming & Fire Control ----------
 local function controlLoop()
   local tick = 0
+  local prevT = os.clock()
   while state.running do
     tick = tick + 1
     local now = os.clock()
+    local loopDt = now - prevT
+    prevT = now
 
     -- Prune stale Lidar players & tag whitelisted radar IDs
     local bestHostileLidar = nil
@@ -533,8 +541,8 @@ local function controlLoop()
           aimTarget.vx, aimTarget.vy, aimTarget.vz, aimTarget.dist or 0)
       end
       logLine(string.format(
-        "t=%03d %-12s arm=%s fire=%s | Y=%.1f P=%.1f | lScans=%d | %s",
-        tick, state.mode, state.armed and "1" or "0", state.firing and "1" or "0",
+        "t=%03d dt=%.2f %-12s arm=%s fire=%s | Y=%.1f P=%.1f | lScans=%d | %s",
+        tick, loopDt, state.mode, state.armed and "1" or "0", state.firing and "1" or "0",
         state.cmdYaw, state.cmdPitch, state.lidarScans, tStr
       ))
     end
@@ -543,7 +551,7 @@ local function controlLoop()
     if tick % 10 == 0 then
       term.clear()
       term.setCursorPos(1, 1)
-      print("=== HYBRID TURRET v5 (EXACT CBC) ===")
+      print("=== HYBRID TURRET v6 (SNIPER CBC) ===")
       print(("Safety: %-6s | Mode: %s"):format(state.armed and "ARMED" or "SAFE", state.mode))
       print(("Lidars: %d | V0: %.1f b/t | WL: %d"):format(#lidars, MUZZLE_BPT, whitelistCount()))
       print(("Mount: %.1f, %.1f, %.1f | P:%+.0f"):format(turretPos.x, turretPos.y, turretPos.z, PITCH_SIGN))
