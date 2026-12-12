@@ -180,9 +180,9 @@ end
 
 local function openFire()
   if not fireCtrl then return end
-  if fireCtrl.fireOn then pcall(fireCtrl.fireOn)
-  elseif fireCtrl.setPowered then pcall(fireCtrl.setPowered, true)
-  elseif fireCtrl.keepFiring then pcall(fireCtrl.keepFiring) end
+  if fireCtrl.keepFiring then pcall(fireCtrl.keepFiring)
+  elseif fireCtrl.fireOn then pcall(fireCtrl.fireOn)
+  elseif fireCtrl.setPowered then pcall(fireCtrl.setPowered, true) end
 end
 
 ceaseFire()
@@ -192,7 +192,7 @@ local logFile = fs.open("turret.log", "w")
 local function logLine(s)
   if logFile then logFile.writeLine(s); logFile.flush() end
 end
-logLine(string.format("=== TURRET v7 (TRUE 10Hz + EXACT 3D MUZZLE CBC SOLVER) | pos=(%.1f,%.1f,%.1f) | v0=%.1f | lidars=%d | radar=%s | wl=%d ===",
+logLine(string.format("=== TURRET v8 (TRUE 10Hz + FULL-AUTO FIRELOOP + 3D CBC) | pos=(%.1f,%.1f,%.1f) | v0=%.1f | lidars=%d | radar=%s | wl=%d ===",
   turretPos.x, turretPos.y, turretPos.z, MUZZLE_BPT, #lidars, radar and "OK" or "NO", whitelistCount()))
 logLine("tick dt mode arm fire | cmdY cmdP ticks leadS | pos(x,y,z) vel(vx,vy,vz) d | est(ex,ey,ez) | lScans rPl")
 
@@ -524,16 +524,15 @@ local function controlLoop()
 
       local shouldFire = (wantFire and state.armed)
       if shouldFire and not state.firing then
-        openFire()
         state.firing = true
       elseif not shouldFire and state.firing then
-        ceaseFire()
         state.firing = false
+        ceaseFire()
       end
     else
       if state.firing then
-        ceaseFire()
         state.firing = false
+        ceaseFire()
       end
       sleep(0.10)
     end
@@ -561,7 +560,7 @@ local function controlLoop()
     if tick % 5 == 0 then
       term.clear()
       term.setCursorPos(1, 1)
-      print("=== HYBRID TURRET v7 (10Hz CBC) ===")
+      print("=== HYBRID TURRET v8 (10Hz AUTO) ===")
       print(("Safety: %-6s | Mode: %s"):format(state.armed and "ARMED" or "SAFE", state.mode))
       print(("dt: %.2fs | V0: %.1f b/t | WL: %d"):format(loopDt, MUZZLE_BPT, whitelistCount()))
       print(("Mount: %.1f, %.1f, %.1f | P:%+.0f"):format(turretPos.x, turretPos.y, turretPos.z, PITCH_SIGN))
@@ -626,8 +625,20 @@ local function keyLoop()
   end
 end
 
--- Launch ALL 3 Lidars in parallel + Radar + Control + Keyboard!
-local tasks = { radarLoop, controlLoop, keyLoop }
+-- ---------- Dedicated Full-Auto Fire Coroutine (zero lag on aiming loop!) ----------
+local function fireLoop()
+  while state.running do
+    if state.firing and state.armed then
+      openFire()
+      sleep(0.10)
+    else
+      sleep(0.05)
+    end
+  end
+end
+
+-- Launch ALL 3 Lidars in parallel + Radar + Control + Fire + Keyboard!
+local tasks = { radarLoop, controlLoop, fireLoop, keyLoop }
 for _, entry in ipairs(lidars) do
   tasks[#tasks + 1] = makeLidarWorker(entry)
 end
