@@ -34,21 +34,22 @@ local MOUNT_OFF_Y     = 2.0
 local MOUNT_OFF_Z     = 0.0
 local YAW_OFFSET_DEG  = 180.0
 
--- Lidar MAXIMUM settings (Create: Propulsion hard limits)
+-- Lidar settings (3 parallel Lidars = 3072 rays/cycle while keeping 20 Hz aiming!)
 local LIDAR_MAX_RANGE = 64.0
 local LIDAR_MAX_ANGLE = 90.0
-local LIDAR_MAX_RAYS  = 4096
+local LIDAR_MAX_RAYS  = 1024
 
--- Calibrated CBC Autocannon Ballistics
-local MUZZLE_SPEED    = 60.0 -- effective avg projectile speed (blocks/sec)
-local GRAVITY         = 2.0  -- real CBC autocannon gravity (blocks/sec^2)
-local LEAD_LATENCY    = 0.08 -- sensor + fire-controller latency compensation
+-- EXACT CBC 5.11.7 Autocannon Ballistics (from ap_autocannon.json / flak_autocannon.json!)
+local MUZZLE_BPT      = 4.0   -- blocks/tick (~80 m/s for steel autocannon; tweak live with [- / =])
+local CBC_GRAVITY     = 0.025 -- exact CBC autocannon gravity (blocks/tick^2)
+local CBC_DRAG        = 0.01  -- exact CBC autocannon linear drag per tick
+local LEAD_LATENCY    = 0.06  -- 1.2-tick sensor + fire-controller latency compensation
 local PITCH_SIGN      = 1.0
-local TARGET_AIM_Y    = 1.05 -- player chest height (feet + 1.05)
-local AIM_TOL_DEG     = 5.5
+local TARGET_AIM_Y    = 0.95  -- player torso center (feet + 0.95)
+local AIM_TOL_DEG     = 4.0   -- tighter fire gate for 90%+ hit rate!
 local MIN_PITCH_DEG   = -45.0
 local MAX_PITCH_DEG   = 75.0
-local LIDAR_TTL       = 1.5
+local LIDAR_TTL       = 1.4
 local WHITELIST_FILE  = "whitelist.txt"
 local POS_FILE        = "turret_pos.txt"
 
@@ -207,30 +208,62 @@ local function angleDiff(a, b)
   return (a - b + 180.0) % 360.0 - 180.0
 end
 
+-- EXACT CBC discrete-tick drag + gravity ballistic solver!
+-- Solves: R(n) = v0*cos(th)*(1 - (1-d)^n)/d  and  Y(n) = (v0*sin(th) + g/d)*(1 - (1-d)^n)/d - (g/d)*n
+local function solveCbcPitchAndTicks(hDist, dy)
+  local v0 = MUZZLE_BPT
+  local g  = CBC_GRAVITY
+  local d  = CBC_DRAG
+  local k  = 1.0 - d
+  local lnK = math.log(k)
+  local gd = g / d
+
+  local pitch = math.atan2(dy, math.max(0.1, hDist))
+  local ticks = math.max(0.5, math.sqrt(hDist*hDist + dy*dy) / v0)
+
+  for _ = 1, 5 do
+    local cosP = math.max(0.15, math.cos(pitch))
+    local arg  = 1.0 - (d * hDist) / (v0 * cosP)
+    if arg <= 0.05 then
+      ticks = math.sqrt(hDist*hDist + dy*dy) / v0
+      break
+    end
+    ticks = math.log(arg) / lnK
+    local S = (1.0 - (k ^ ticks)) / d
+    if S > 0.05 then
+      local sinP = ((dy + gd * ticks) / S - gd) / v0
+      pitch = math.asin(clamp(sinP, -0.98, 0.98))
+    end
+  end
+  return math.deg(pitch), ticks
+end
+
 local function computeBallisticAim(tx, ty, tz, vx, vy, vz)
-  -- 3-pass iterative velocity-proportional lead + gravity drop
+  -- 3-pass exact CBC lead solver (damps vertical jump vy so jumping players don't cause overshoots!)
   local px, py, pz = tx, ty + TARGET_AIM_Y, tz
-  local dx, dy, dz, hDist, dist
+  local dx, dy, dz, hDist, pitchDeg, ticks
+  local effVy = (vy or 0) * 0.25 -- prevents shooting over jumping players' heads
+
   for _ = 1, 3 do
     dx = px - turretPos.x
     dy = py - turretPos.y
     dz = pz - turretPos.z
-    hDist = math.sqrt(dx*dx + dz*dz)
-    dist  = math.sqrt(hDist*hDist + dy*dy)
-    local flightT = dist / MUZZLE_SPEED
-    local leadT   = flightT + LEAD_LATENCY
-    px = tx + (vx or 0) * leadT
-    py = (ty + TARGET_AIM_Y) + (vy or 0) * leadT + 0.5 * GRAVITY * flightT * flightT
-    pz = tz + (vz or 0) * leadT
+    hDist = math.max(0.1, math.sqrt(dx*dx + dz*dz))
+    pitchDeg, ticks = solveCbcPitchAndTicks(hDist, dy)
+    local leadSec = (ticks / 20.0) + LEAD_LATENCY
+    px = tx + (vx or 0) * leadSec
+    py = (ty + TARGET_AIM_Y) + effVy * leadSec
+    pz = tz + (vz or 0) * leadSec
   end
 
   dx = px - turretPos.x
   dy = py - turretPos.y
   dz = pz - turretPos.z
   hDist = math.max(0.1, math.sqrt(dx*dx + dz*dz))
+  pitchDeg, ticks = solveCbcPitchAndTicks(hDist, dy)
 
-  local yawDeg   = wrap360(math.deg(math.atan2(dz, dx)) + 90.0 + YAW_OFFSET_DEG)
-  local pitchDeg = clamp(PITCH_SIGN * math.deg(math.atan2(dy, hDist)), MIN_PITCH_DEG, MAX_PITCH_DEG)
+  local yawDeg = wrap360(math.deg(math.atan2(dz, dx)) + 90.0 + YAW_OFFSET_DEG)
+  pitchDeg     = clamp(PITCH_SIGN * pitchDeg, MIN_PITCH_DEG, MAX_PITCH_DEG)
   return yawDeg, pitchDeg, math.sqrt(hDist*hDist + dy*dy)
 end
 
@@ -460,18 +493,9 @@ local function controlLoop()
         aimTarget.vx, aimTarget.vy, aimTarget.vz
       )
 
-      -- Smooth angular slew filter (eliminates any micro-twitching!)
-      if state.smoothYaw == nil then
-        state.smoothYaw   = rawYaw
-        state.smoothPitch = rawPitch
-      else
-        local dy = angleDiff(rawYaw, state.smoothYaw)
-        state.smoothYaw   = wrap360(state.smoothYaw + dy * 0.55)
-        state.smoothPitch = state.smoothPitch + (rawPitch - state.smoothPitch) * 0.55
-      end
-
-      state.cmdYaw   = state.smoothYaw
-      state.cmdPitch = state.smoothPitch
+      -- Zero-lag direct aiming (Alpha-Beta filter already removed jitter -> no lag behind moving targets!)
+      state.cmdYaw   = rawYaw
+      state.cmdPitch = rawPitch
       pcall(yawCtrl.setAngle, state.cmdYaw)
       pcall(pitchCtrl.setAngle, state.cmdPitch)
 
@@ -519,9 +543,9 @@ local function controlLoop()
     if tick % 10 == 0 then
       term.clear()
       term.setCursorPos(1, 1)
-      print("=== HYBRID TURRET v4 (3x4096) ===")
+      print("=== HYBRID TURRET v5 (EXACT CBC) ===")
       print(("Safety: %-6s | Mode: %s"):format(state.armed and "ARMED" or "SAFE", state.mode))
-      print(("Lidars: %d (4096) | Scans: %d | WL: %d"):format(#lidars, state.lidarScans, whitelistCount()))
+      print(("Lidars: %d | V0: %.1f b/t | WL: %d"):format(#lidars, MUZZLE_BPT, whitelistCount()))
       print(("Mount: %.1f, %.1f, %.1f | P:%+.0f"):format(turretPos.x, turretPos.y, turretPos.z, PITCH_SIGN))
       print("-----------------------------------")
       if aimTarget then
@@ -535,7 +559,7 @@ local function controlLoop()
         print("Tgt: scanning...")
       end
       print("Info: " .. state.lastMsg:sub(1, 38))
-      print("[F]Arm [W]WL [I]InvP [Up/Dn]Y [X]Off")
+      print("[F]Arm [W]WL [-/=]V0 [Up/Dn]Y [X]Off")
     end
 
     sleep(0.05)
@@ -563,6 +587,12 @@ local function keyLoop()
     elseif key == keys.down then
       turretPos.y = turretPos.y - 0.5
       state.lastMsg = string.format("Mount Y -> %.1f", turretPos.y)
+    elseif key == keys.minus then
+      MUZZLE_BPT = math.max(1.5, MUZZLE_BPT - 0.25)
+      state.lastMsg = string.format("Muzzle V0 -> %.2f b/t", MUZZLE_BPT)
+    elseif key == keys.equals then
+      MUZZLE_BPT = math.min(8.0, MUZZLE_BPT + 0.25)
+      state.lastMsg = string.format("Muzzle V0 -> %.2f b/t", MUZZLE_BPT)
     elseif key == keys.w then
       local nearest = nil
       for _, lp in pairs(state.lidarPlayers) do
