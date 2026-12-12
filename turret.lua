@@ -53,6 +53,9 @@ local AIM_TOL_DEG     = 3.5   -- sniper fire gate (+-3.5 deg)
 local MIN_PITCH_DEG   = -45.0
 local MAX_PITCH_DEG   = 75.0
 local LIDAR_TTL       = 1.4
+local IDLE_RETURN_SEC = 2.5  -- seconds with no target before returning barrel to home pose
+local HOME_YAW_DEG    = 180.0 -- default straight-forward yaw (auto-captured at startup if valid)
+local HOME_PITCH_DEG  = 0.0   -- level horizon
 local WHITELIST_FILE  = "whitelist.txt"
 local POS_FILE        = "turret_pos.txt"
 
@@ -293,6 +296,8 @@ local state = {
   radarTracks   = {}, -- id   -> Alpha-Beta track { id, x, y, z, vx, vy, vz, seenAt, dist, friendly }
   safeRadarIds  = {},
   activeTarget  = nil,
+  lastTargetAt  = os.clock(),
+  atHome        = false,
   smoothYaw     = nil,
   smoothPitch   = nil,
   cmdYaw        = 0.0,
@@ -503,6 +508,8 @@ local function controlLoop()
     local dbgTicks, dbgLead, dbgEx, dbgEy, dbgEz = 0, 0, 0, 0, 0
 
     if aimTarget then
+      state.lastTargetAt = now
+      state.atHome       = false
       -- Continuous extrapolation between sensor scans
       local age  = clamp(now - aimTarget.seenAt, 0.0, 0.45)
       local estX = aimTarget.x + aimTarget.vx * age
@@ -534,7 +541,16 @@ local function controlLoop()
         state.firing = false
         ceaseFire()
       end
-      sleep(0.10)
+      -- Return barrel to standard home position after IDLE_RETURN_SEC with no targets
+      if not state.atHome and (now - state.lastTargetAt) >= IDLE_RETURN_SEC then
+        state.cmdYaw   = HOME_YAW_DEG
+        state.cmdPitch = HOME_PITCH_DEG
+        pcall(yawCtrl.setAngle, HOME_YAW_DEG)
+        pcall(pitchCtrl.setAngle, HOME_PITCH_DEG)
+        state.atHome = true
+      else
+        sleep(0.10)
+      end
     end
 
     -- Full diagnostic log (every 2 ticks = 5 Hz, up to 1000 ticks!)
