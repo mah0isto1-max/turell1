@@ -180,7 +180,38 @@ local function logLine(s)
     logFile.flush()
   end
 end
-logLine(string.format("=== TURRET v1 | pos=(%.1f,%.1f,%.1f) | lidars=%d | radar=%s | fire=%s | wl=%d ===",
+
+-- Dump ALL adjacent sides and CEE pins 1..11 for full diagnostics
+local adjInfo = {}
+for _, side in ipairs(peripheral.getNames()) do
+  adjInfo[#adjInfo + 1] = side .. "=" .. tostring(peripheral.getType(side))
+end
+logLine("ADJACENT: " .. table.concat(adjInfo, ", "))
+if cee then
+  local pinInfo = {}
+  for pin = 1, 11 do
+    local okH, has = pcall(cee.hasPeripheral, pin)
+    if okH and has then
+      local okT, pt = pcall(cee.getPeripheralType, pin)
+      pinInfo[#pinInfo + 1] = ("pin%d=%s"):format(pin, tostring(pt))
+    end
+  end
+  logLine("CEE_PINS: " .. table.concat(pinInfo, ", "))
+end
+
+local function listMethods(p)
+  if type(p) ~= "table" then return "nil" end
+  local m = {}
+  for k, _ in pairs(p) do m[#m + 1] = tostring(k) end
+  table.sort(m)
+  return table.concat(m, ",")
+end
+
+logLine("YAW_M: " .. listMethods(yawCtrl))
+logLine("PITCH_M: " .. listMethods(pitchCtrl))
+logLine("FIRE_M: " .. listMethods(fireCtrl))
+logLine("RADAR_M: " .. listMethods(radar))
+logLine(string.format("=== TURRET v1-DIAG | pos=(%.1f,%.1f,%.1f) | lidars=%d | radar=%s | fire=%s | wl=%d ===",
   turretPos.x, turretPos.y, turretPos.z, #lidars,
   radar and "OK" or "NO", fireCtrl and "OK" or "NO", whitelistCount()))
 
@@ -242,6 +273,11 @@ local state = {
   cmdPitch      = 0.0,
   curYaw        = 0.0,
   curPitch      = 0.0,
+  lidarScans    = 0,
+  lidarErr      = "",
+  radarTracksN  = 0,
+  radarErr      = "",
+  aimErr        = "",
   lastMsg       = (whitelistCount() == 0) and "Whitelist empty -> SAFE! Press [W] then [F]" or "Ready",
 }
 
@@ -265,7 +301,10 @@ local function lidarLoop()
         blockState = false,
         ownShip    = false,
       })
-      if ok and type(hits) == "table" then
+      if not ok then
+        state.lidarErr = "pin" .. entry.pin .. ":" .. tostring(hits)
+      elseif type(hits) == "table" then
+        state.lidarScans = state.lidarScans + 1
         local now = os.clock()
         local seenThisScan = {}
         for i = 1, #hits do
@@ -311,7 +350,10 @@ local function radarLoop()
   while state.running do
     if radar and radar.getTracks then
       local ok, tracks = pcall(radar.getTracks)
-      if ok and type(tracks) == "table" then
+      if not ok then
+        state.radarErr = tostring(tracks)
+      elseif type(tracks) == "table" then
+        state.radarTracksN = #tracks
         local list = {}
         for _, t in ipairs(tracks) do
           local cat = string.upper(tostring(t.category or ""))
@@ -384,8 +426,10 @@ local function controlLoop()
         bestHostileLidar.vx, bestHostileLidar.vy, bestHostileLidar.vz
       )
       state.cmdYaw, state.cmdPitch = yDeg, pDeg
-      pcall(yawCtrl.setAngle, yDeg)
-      pcall(pitchCtrl.setAngle, pDeg)
+      local okSY, errSY = pcall(yawCtrl.setAngle, yDeg)
+      local okSP, errSP = pcall(pitchCtrl.setAngle, pDeg)
+      if not okSY then state.aimErr = "Y:" .. tostring(errSY) end
+      if not okSP then state.aimErr = "P:" .. tostring(errSP) end
 
       local okY, curY = pcall(yawCtrl.getAngle)
       local okP, curP = pcall(pitchCtrl.getAngle)
@@ -426,8 +470,10 @@ local function controlLoop()
           bestRadar.vx, bestRadar.vy, bestRadar.vz
         )
         state.cmdYaw, state.cmdPitch = yDeg, pDeg
-        pcall(yawCtrl.setAngle, yDeg)
-        pcall(pitchCtrl.setAngle, pDeg)
+        local okSY, errSY = pcall(yawCtrl.setAngle, yDeg)
+        local okSP, errSP = pcall(pitchCtrl.setAngle, pDeg)
+        if not okSY then state.aimErr = "Y:" .. tostring(errSY) end
+        if not okSP then state.aimErr = "P:" .. tostring(errSP) end
 
         local okY, curY = pcall(yawCtrl.getAngle)
         local okP, curP = pcall(pitchCtrl.getAngle)
@@ -437,6 +483,28 @@ local function controlLoop()
         state.mode = "IDLE"
         state.activeTarget = nil
       end
+    end
+
+    -- Full diagnostic log (every 2 ticks = 5 Hz, up to 500 ticks)
+    if tick <= 500 and tick % 2 == 0 then
+      local lpNames = {}
+      for nm, lp in pairs(state.lidarPlayers) do
+        lpNames[#lpNames + 1] = string.format("%s(%.1f,%.1f,%.1f)", nm, lp.x, lp.y, lp.z)
+      end
+      local tStr = "none"
+      if state.activeTarget then
+        local t = state.activeTarget
+        tStr = string.format("%s@(%.1f,%.1f,%.1f) d=%.1f",
+          t.name or ("R:" .. tostring(t.id):sub(1, 6)), t.x, t.y, t.z, t.dist or 0)
+      end
+      logLine(string.format(
+        "t=%03d mode=%-12s arm=%s fire=%s | Y=%.1f/%.1f P=%.1f/%.1f | lScans=%d lPl=[%s] | rAll=%d rPl=%d | tgt=%s | err=[L:%s R:%s A:%s]",
+        tick, state.mode, state.armed and "1" or "0", state.firing and "1" or "0",
+        state.curYaw, state.cmdYaw, state.curPitch, state.cmdPitch,
+        state.lidarScans, table.concat(lpNames, ";"),
+        state.radarTracksN, #state.radarPlayers,
+        tStr, state.lidarErr, state.radarErr, state.aimErr
+      ))
     end
 
     -- Terminal UI (5 Hz)
