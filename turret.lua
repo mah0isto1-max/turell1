@@ -21,9 +21,11 @@
 --   turret list              -- show whitelist
 --
 -- In-Run Controls:
---   [F] Toggle SAFE / ARMED (fire enable)
---   [W] Add nearest Lidar-spotted player to whitelist
---   [X] Emergency stop (cease fire)
+--   [F]       Toggle SAFE / ARMED (fire enable)
+--   [W]       Add nearest Lidar-spotted player to whitelist
+--   [I]       Invert Pitch sign (+1 / -1) if aiming opposite vertically
+--   [Up/Down] Adjust Mount Y offset +-0.5 block live
+--   [X]       Emergency stop (cease fire)
 -- ============================================================================
 
 local FIRE_PIN        = 1
@@ -39,10 +41,11 @@ local MOUNT_OFF_Y     = 2.0
 local MOUNT_OFF_Z     = 0.0
 local YAW_OFFSET_DEG  = 180.0 -- Create: Radar 0 deg = South (+Z)
 
--- Autocannon ballistics & lead prediction
-local MUZZLE_SPEED    = 48.0 -- CBC autocannon projectile speed (~2.4 blocks/tick)
-local GRAVITY         = 10.0 -- blocks/sec^2
-local LEAD_LATENCY    = 0.12 -- compensates sensor + fire-controller tick latency
+-- Autocannon ballistics & lead prediction (real CBC autocannon: ~75 m/s, low gravity ~2.0 m/s^2!)
+local MUZZLE_SPEED    = 75.0 -- CBC autocannon projectile speed (~3.75 blocks/tick)
+local GRAVITY         = 2.0  -- real CBC autocannon gravity (~0.005 blocks/tick^2)
+local LEAD_LATENCY    = 0.10 -- compensates sensor + fire-controller tick latency
+local PITCH_SIGN      = 1.0  -- toggle live with [I] if pitch is inverted
 local TARGET_AIM_Y    = 1.05 -- aim at player chest height (feet + 1.05)
 local AIM_TOL_DEG     = 5.0  -- fire when barrel is within +-5 deg of target
 local MIN_PITCH_DEG   = -45.0
@@ -297,7 +300,7 @@ local function computeBallisticAim(tx, ty, tz, vx, vy, vz)
 
   -- Exact Create: Radar AutoYawController convention
   local yawDeg   = wrap360(math.deg(math.atan2(dz, dx)) + 90.0 + YAW_OFFSET_DEG)
-  local pitchDeg = clamp(math.deg(math.atan2(dy, hDist)), MIN_PITCH_DEG, MAX_PITCH_DEG)
+  local pitchDeg = clamp(PITCH_SIGN * math.deg(math.atan2(dy, hDist)), MIN_PITCH_DEG, MAX_PITCH_DEG)
   return yawDeg, pitchDeg, math.sqrt(hDist*hDist + dy*dy)
 end
 
@@ -561,10 +564,10 @@ local function controlLoop()
     if tick % 10 == 0 then
       term.clear()
       term.setCursorPos(1, 1)
-      print("=== HYBRID AUTOCANNON TURRET v2 ===")
+      print("=== HYBRID AUTOCANNON TURRET v3 ===")
       print(("Safety: %-6s | Mode: %s"):format(state.armed and "ARMED" or "SAFE", state.mode))
       print(("Lidars: %d | Radar: %s | WL: %d"):format(#lidars, radar and "OK" or "NO", whitelistCount()))
-      print(("Mount: %.1f, %.1f, %.1f"):format(turretPos.x, turretPos.y, turretPos.z))
+      print(("Mount: %.1f, %.1f, %.1f | PSign:%+.0f"):format(turretPos.x, turretPos.y, turretPos.z, PITCH_SIGN))
       print("-----------------------------------")
       if state.activeTarget then
         local t = state.activeTarget
@@ -577,7 +580,7 @@ local function controlLoop()
       end
       print("")
       print("Info: " .. state.lastMsg:sub(1, 42))
-      print("[F]Safe/Arm [W]WhitelistNear [X]Stop")
+      print("[F]Arm [W]WL [I]InvP [Up/Dn]Y [X]Stop")
     end
 
     sleep(0.05)
@@ -596,6 +599,16 @@ local function keyLoop()
       if not state.armed then ceaseFire() end
       state.lastMsg = state.armed and "WEAPON ARMED!" or "WEAPON SAFE"
       logLine("SAFETY -> " .. (state.armed and "ARMED" or "SAFE"))
+    elseif key == keys.i then
+      PITCH_SIGN = -PITCH_SIGN
+      state.lastMsg = string.format("Pitch sign -> %+.0f", PITCH_SIGN)
+      logLine("PITCH_SIGN -> " .. tostring(PITCH_SIGN))
+    elseif key == keys.up then
+      turretPos.y = turretPos.y + 0.5
+      state.lastMsg = string.format("Mount Y -> %.1f", turretPos.y)
+    elseif key == keys.down then
+      turretPos.y = turretPos.y - 0.5
+      state.lastMsg = string.format("Mount Y -> %.1f", turretPos.y)
     elseif key == keys.w then
       -- Find closest Lidar-spotted player and add to whitelist!
       local nearest = nil
