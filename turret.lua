@@ -32,20 +32,22 @@ local RADAR_PIN       = 5
 local YAW_SIDE        = "right"
 local PITCH_SIDE      = "top"
 
--- Cannon mount offset relative to Aviation Radar block (tweak if needed)
-local MOUNT_OFF_X     = 0.0
-local MOUNT_OFF_Y     = 2.0  -- barrel pivot is ~2 blocks above Plane Radar
+-- Cannon mount offset relative to Aviation Radar block
+-- (Aviation Radar is 1 block to the right (+X) and ~2 blocks below the barrel pivot)
+local MOUNT_OFF_X     = -1.0
+local MOUNT_OFF_Y     = 2.0
 local MOUNT_OFF_Z     = 0.0
-local YAW_OFFSET_DEG  = 180.0 -- Create: Radar 0 deg = South (+Z), flipped 180 deg!
+local YAW_OFFSET_DEG  = 180.0 -- Create: Radar 0 deg = South (+Z)
 
--- Autocannon ballistics
-local MUZZLE_SPEED    = 80.0 -- blocks/sec (~4 blocks/tick for CBC autocannon)
+-- Autocannon ballistics & lead prediction
+local MUZZLE_SPEED    = 48.0 -- CBC autocannon projectile speed (~2.4 blocks/tick)
 local GRAVITY         = 10.0 -- blocks/sec^2
+local LEAD_LATENCY    = 0.12 -- compensates sensor + fire-controller tick latency
 local TARGET_AIM_Y    = 1.05 -- aim at player chest height (feet + 1.05)
-local AIM_TOL_DEG     = 4.5  -- fire when barrel is within +-4.5 deg of target
+local AIM_TOL_DEG     = 5.0  -- fire when barrel is within +-5 deg of target
 local MIN_PITCH_DEG   = -45.0
 local MAX_PITCH_DEG   = 75.0
-local LIDAR_TTL       = 1.4  -- seconds a Lidar player lock stays fresh
+local LIDAR_TTL       = 1.4
 local WHITELIST_FILE  = "whitelist.txt"
 local POS_FILE        = "turret_pos.txt"
 
@@ -272,19 +274,20 @@ local function angleDiff(a, b)
 end
 
 local function computeBallisticAim(tx, ty, tz, vx, vy, vz)
-  -- Two-pass iterative lead + gravity drop for autocannon
+  -- Three-pass iterative ballistic lead + latency + gravity drop for CBC autocannon
   local px, py, pz = tx, ty + TARGET_AIM_Y, tz
   local dx, dy, dz, hDist, dist
-  for _ = 1, 2 do
+  for _ = 1, 3 do
     dx = px - turretPos.x
     dy = py - turretPos.y
     dz = pz - turretPos.z
     hDist = math.sqrt(dx*dx + dz*dz)
     dist  = math.sqrt(hDist*hDist + dy*dy)
-    local t = dist / MUZZLE_SPEED
-    px = tx + (vx or 0) * t
-    py = (ty + TARGET_AIM_Y) + (vy or 0) * t + 0.5 * GRAVITY * t * t
-    pz = tz + (vz or 0) * t
+    local flightT = dist / MUZZLE_SPEED
+    local leadT   = flightT + LEAD_LATENCY
+    px = tx + (vx or 0) * leadT
+    py = (ty + TARGET_AIM_Y) + (vy or 0) * leadT + 0.5 * GRAVITY * flightT * flightT
+    pz = tz + (vz or 0) * leadT
   end
 
   dx = px - turretPos.x
@@ -292,7 +295,7 @@ local function computeBallisticAim(tx, ty, tz, vx, vy, vz)
   dz = pz - turretPos.z
   hDist = math.max(0.1, math.sqrt(dx*dx + dz*dz))
 
-  -- Exact Create: Radar AutoYawController convention: deg(atan2(dz, dx)) + 90
+  -- Exact Create: Radar AutoYawController convention
   local yawDeg   = wrap360(math.deg(math.atan2(dz, dx)) + 90.0 + YAW_OFFSET_DEG)
   local pitchDeg = clamp(math.deg(math.atan2(dy, hDist)), MIN_PITCH_DEG, MAX_PITCH_DEG)
   return yawDeg, pitchDeg, math.sqrt(hDist*hDist + dy*dy)
@@ -320,7 +323,7 @@ local state = {
   lastMsg       = (whitelistCount() == 0) and "Whitelist empty -> SAFE! Press [W] then [F]" or "Ready",
 }
 
--- ---------- Coroutine 1: Fast 3-Lidar Player Scanner (Identifies Nicknames!) ----------
+-- ---------- Coroutine 1: Ultra-Fast 3-Lidar Player Scanner ----------
 local function lidarLoop()
   local idx = 1
   while state.running do
@@ -330,10 +333,10 @@ local function lidarLoop()
       local ok, hits = pcall(entry.p.scan, {
         range      = 64.0,
         angle      = 90.0,
-        rays       = 512,
+        rays       = 256, -- 2x faster scan cadence for rapid tracking!
         players    = true,
         entities   = false,
-        blocks     = true, -- line-of-sight: won't shoot through walls!
+        blocks     = true,
         fluids     = false,
         nonSolid   = false,
         seeThrough = false,
@@ -360,10 +363,13 @@ local function lidarLoop()
                 local vx, vy, vz = 0, 0, 0
                 if prev then
                   local dt = now - prev.seenAt
-                  if dt > 0.05 and dt < 1.5 then
-                    vx = prev.vx * 0.4 + ((ex - prev.x) / dt) * 0.6
-                    vy = prev.vy * 0.4 + ((ey - prev.y) / dt) * 0.6
-                    vz = prev.vz * 0.4 + ((ez - prev.z) / dt) * 0.6
+                  if dt > 0.04 and dt < 1.2 then
+                    local rawVx = clamp((ex - prev.x) / dt, -35, 35)
+                    local rawVy = clamp((ey - prev.y) / dt, -25, 25)
+                    local rawVz = clamp((ez - prev.z) / dt, -35, 35)
+                    vx = prev.vx * 0.25 + rawVx * 0.75
+                    vy = prev.vy * 0.25 + rawVy * 0.75
+                    vz = prev.vz * 0.25 + rawVz * 0.75
                   end
                 end
                 local dx, dy, dz = ex - turretPos.x, ey - turretPos.y, ez - turretPos.z
@@ -384,7 +390,7 @@ local function lidarLoop()
   end
 end
 
--- ---------- Coroutine 2: Aviation Radar Long-Range Scanner ----------
+-- ---------- Coroutine 2: Fast 20 Hz Aviation Radar Scanner ----------
 local function radarLoop()
   while state.running do
     if radar and radar.getTracks then
@@ -415,7 +421,7 @@ local function radarLoop()
         state.radarPlayers = list
       end
     end
-    sleep(0.15)
+    sleep(0.05)
   end
 end
 
@@ -456,12 +462,17 @@ local function controlLoop()
       end
     end
 
-    -- Priority 1: Hostile player confirmed by Lidar -> AIM + FIRE!
+    -- Priority 1: Hostile player confirmed by Lidar -> 20 Hz Smooth Extrapolated AIM + FIRE!
     if bestHostileLidar then
       state.mode = "ENGAGE_LIDAR"
       state.activeTarget = bestHostileLidar
+      -- Smoothly extrapolate target position between Lidar scans!
+      local age = math.min(0.45, math.max(0.0, now - bestHostileLidar.seenAt))
+      local estX = bestHostileLidar.x + bestHostileLidar.vx * age
+      local estY = bestHostileLidar.y + bestHostileLidar.vy * age
+      local estZ = bestHostileLidar.z + bestHostileLidar.vz * age
       local yDeg, pDeg = computeBallisticAim(
-        bestHostileLidar.x, bestHostileLidar.y, bestHostileLidar.z,
+        estX, estY, estZ,
         bestHostileLidar.vx, bestHostileLidar.vy, bestHostileLidar.vz
       )
       state.cmdYaw, state.cmdPitch = yDeg, pDeg
@@ -524,11 +535,11 @@ local function controlLoop()
       end
     end
 
-    -- Full diagnostic log (every 2 ticks = 5 Hz, up to 500 ticks)
-    if tick <= 500 and tick % 2 == 0 then
+    -- Full diagnostic log (every 4 ticks = 5 Hz, up to 800 ticks)
+    if tick <= 800 and tick % 4 == 0 then
       local lpNames = {}
       for nm, lp in pairs(state.lidarPlayers) do
-        lpNames[#lpNames + 1] = string.format("%s(%.1f,%.1f,%.1f)", nm, lp.x, lp.y, lp.z)
+        lpNames[#lpNames + 1] = string.format("%s(%.1f,%.1f,%.1f v=%.1f,%.1f)", nm, lp.x, lp.y, lp.z, lp.vx, lp.vz)
       end
       local tStr = "none"
       if state.activeTarget then
@@ -546,14 +557,14 @@ local function controlLoop()
       ))
     end
 
-    -- Terminal UI (5 Hz)
-    if tick % 2 == 0 then
+    -- Terminal UI (2 Hz so aiming loop stays blazing fast at 20 Hz!)
+    if tick % 10 == 0 then
       term.clear()
       term.setCursorPos(1, 1)
-      print("=== HYBRID AUTOCANNON TURRET v1 ===")
+      print("=== HYBRID AUTOCANNON TURRET v2 ===")
       print(("Safety: %-6s | Mode: %s"):format(state.armed and "ARMED" or "SAFE", state.mode))
       print(("Lidars: %d | Radar: %s | WL: %d"):format(#lidars, radar and "OK" or "NO", whitelistCount()))
-      print(("Pos: %.0f, %.0f, %.0f"):format(turretPos.x, turretPos.y, turretPos.z))
+      print(("Mount: %.1f, %.1f, %.1f"):format(turretPos.x, turretPos.y, turretPos.z))
       print("-----------------------------------")
       if state.activeTarget then
         local t = state.activeTarget
@@ -569,7 +580,7 @@ local function controlLoop()
       print("[F]Safe/Arm [W]WhitelistNear [X]Stop")
     end
 
-    sleep(0.10)
+    sleep(0.05)
   end
 end
 
