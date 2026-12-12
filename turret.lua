@@ -180,9 +180,9 @@ end
 
 local function openFire()
   if not fireCtrl then return end
-  if fireCtrl.keepFiring then pcall(fireCtrl.keepFiring)
-  elseif fireCtrl.fireOn then pcall(fireCtrl.fireOn)
-  elseif fireCtrl.setPowered then pcall(fireCtrl.setPowered, true) end
+  if fireCtrl.fireOn then pcall(fireCtrl.fireOn)
+  elseif fireCtrl.setPowered then pcall(fireCtrl.setPowered, true)
+  elseif fireCtrl.keepFiring then pcall(fireCtrl.keepFiring) end
 end
 
 ceaseFire()
@@ -192,8 +192,9 @@ local logFile = fs.open("turret.log", "w")
 local function logLine(s)
   if logFile then logFile.writeLine(s); logFile.flush() end
 end
-logLine(string.format("=== TURRET v6 (EXACT CBC v0=%.1f b/t + TRUE 20Hz) | pos=(%.1f,%.1f,%.1f) | lidars=%d | radar=%s | wl=%d ===",
-  MUZZLE_BPT, turretPos.x, turretPos.y, turretPos.z, #lidars, radar and "OK" or "NO", whitelistCount()))
+logLine(string.format("=== TURRET v7 (TRUE 10Hz + EXACT 3D MUZZLE CBC SOLVER) | pos=(%.1f,%.1f,%.1f) | v0=%.1f | lidars=%d | radar=%s | wl=%d ===",
+  turretPos.x, turretPos.y, turretPos.z, MUZZLE_BPT, #lidars, radar and "OK" or "NO", whitelistCount()))
+logLine("tick dt mode arm fire | cmdY cmdP ticks leadS | pos(x,y,z) vel(vx,vy,vz) d | est(ex,ey,ez) | lScans rPl")
 
 -- ---------- Math & Ballistics ----------
 local function clamp(v, lo, hi)
@@ -211,43 +212,53 @@ local function angleDiff(a, b)
   return (a - b + 180.0) % 360.0 - 180.0
 end
 
--- EXACT CBC discrete-tick drag + gravity ballistic solver!
--- Solves: R(n) = v0*cos(th)*(1 - (1-d)^n)/d  and  Y(n) = (v0*sin(th) + g/d)*(1 - (1-d)^n)/d - (g/d)*n
+-- EXACT 3D-collinear barrel-tip + CBC discrete-tick drag & gravity solver!
+-- Works accurately at EVERY pitch from -45 deg to +75 deg!
 local function solveCbcPitchAndTicks(hDist, dy)
-  local v0 = MUZZLE_BPT
-  local g  = CBC_GRAVITY
-  local d  = CBC_DRAG
-  local k  = 1.0 - d
+  local v0  = MUZZLE_BPT
+  local g   = CBC_GRAVITY
+  local d   = CBC_DRAG
+  local k   = 1.0 - d
   local lnK = math.log(k)
-  local gd = g / d
+  local gd  = g / d
 
-  -- Bullet spawns at muzzle tip (BARREL_LEN ahead of pivot)
-  local effDist = math.max(0.5, hDist - BARREL_LEN)
   local pitch = math.atan2(dy, math.max(0.1, hDist))
-  local ticks = math.max(0.3, math.sqrt(effDist*effDist + dy*dy) / v0)
+  local dist3 = math.sqrt(hDist*hDist + dy*dy)
+  local ticks = math.max(0.2, math.max(0.2, dist3 - BARREL_LEN) / v0)
 
   for _ = 1, 5 do
-    local cosP = math.max(0.15, math.cos(pitch))
-    local arg  = 1.0 - (d * effDist) / (v0 * cosP)
+    local cosP = math.cos(pitch)
+    local sinP = math.sin(pitch)
+    -- Bullet spawns at (BARREL_LEN * cosP, BARREL_LEN * sinP) along barrel axis!
+    local remH = hDist - BARREL_LEN * cosP
+    local remY = dy    - BARREL_LEN * sinP
+    if remH <= 0.3 then
+      pitch = math.atan2(dy, math.max(0.1, hDist))
+      ticks = 0.2
+      break
+    end
+    local arg = 1.0 - (d * remH) / (v0 * math.max(0.15, cosP))
     if arg <= 0.05 then
-      ticks = math.sqrt(effDist*effDist + dy*dy) / v0
+      ticks = math.sqrt(remH*remH + remY*remY) / v0
       break
     end
     ticks = math.log(arg) / lnK
     local S = (1.0 - (k ^ ticks)) / d
     if S > 0.05 then
-      local sinP = ((dy + gd * ticks) / S - gd) / v0
-      pitch = math.asin(clamp(sinP, -0.98, 0.98))
+      local newSin = ((remY + gd * ticks) / S - gd) / v0
+      pitch = math.asin(clamp(newSin, -0.98, 0.98))
     end
   end
   return math.deg(pitch), ticks
 end
 
 local function computeBallisticAim(tx, ty, tz, vx, vy, vz)
-  -- 3-pass exact CBC lead solver (damps vertical jump vy so jumping players don't cause overshoots!)
+  -- 3-pass exact CBC lead solver (damps small jump vy, tracks real flying vy!)
   local px, py, pz = tx, ty + TARGET_AIM_Y, tz
-  local dx, dy, dz, hDist, pitchDeg, ticks
-  local effVy = (vy or 0) * 0.25 -- prevents shooting over jumping players' heads
+  local dx, dy, dz, hDist, pitchDeg, ticks, leadSec
+  -- If |vy| > 5.0 player is flying/falling fast -> use 0.75*vy; small jumps -> 0.20*vy
+  local vyScale = (math.abs(vy or 0) > 5.0) and 0.75 or 0.20
+  local effVy = (vy or 0) * vyScale
 
   for _ = 1, 3 do
     dx = px - turretPos.x
@@ -255,7 +266,7 @@ local function computeBallisticAim(tx, ty, tz, vx, vy, vz)
     dz = pz - turretPos.z
     hDist = math.max(0.1, math.sqrt(dx*dx + dz*dz))
     pitchDeg, ticks = solveCbcPitchAndTicks(hDist, dy)
-    local leadSec = (ticks / 20.0) + LEAD_LATENCY
+    leadSec = (ticks / 20.0) + LEAD_LATENCY
     px = tx + (vx or 0) * leadSec
     py = (ty + TARGET_AIM_Y) + effVy * leadSec
     pz = tz + (vz or 0) * leadSec
@@ -269,7 +280,7 @@ local function computeBallisticAim(tx, ty, tz, vx, vy, vz)
 
   local yawDeg = wrap360(math.deg(math.atan2(dz, dx)) + 90.0 + YAW_OFFSET_DEG)
   pitchDeg     = clamp(PITCH_SIGN * pitchDeg, MIN_PITCH_DEG, MAX_PITCH_DEG)
-  return yawDeg, pitchDeg, math.sqrt(hDist*hDist + dy*dy)
+  return yawDeg, pitchDeg, math.sqrt(hDist*hDist + dy*dy), ticks, leadSec, px, py, pz
 end
 
 -- ---------- Shared State ----------
@@ -489,71 +500,70 @@ local function controlLoop()
 
     state.activeTarget = aimTarget
 
+    local dbgTicks, dbgLead, dbgEx, dbgEy, dbgEz = 0, 0, 0, 0, 0
+
     if aimTarget then
-      -- Continuous 20 Hz extrapolation between sensor scans (zero stepping!)
+      -- Continuous extrapolation between sensor scans
       local age  = clamp(now - aimTarget.seenAt, 0.0, 0.45)
       local estX = aimTarget.x + aimTarget.vx * age
       local estY = aimTarget.y + aimTarget.vy * age
       local estZ = aimTarget.z + aimTarget.vz * age
 
-      local rawYaw, rawPitch = computeBallisticAim(
+      local rawYaw, rawPitch, _, ticks, leadSec, px, py, pz = computeBallisticAim(
         estX, estY, estZ,
         aimTarget.vx, aimTarget.vy, aimTarget.vz
       )
+      dbgTicks, dbgLead, dbgEx, dbgEy, dbgEz = ticks or 0, leadSec or 0, px or 0, py or 0, pz or 0
 
-      -- Zero-lag direct aiming (Alpha-Beta filter already removed jitter -> no lag behind moving targets!)
+      -- ONLY 2 mainThread calls per loop (setAngle Yaw + setAngle Pitch = 0.10s = 10 Hz, 3x faster!)
+      -- Latch fireOn/fireOff ONLY on state transitions to avoid wasting ticks!
       state.cmdYaw   = rawYaw
       state.cmdPitch = rawPitch
       pcall(yawCtrl.setAngle, state.cmdYaw)
       pcall(pitchCtrl.setAngle, state.cmdPitch)
 
-      local okY, curY = pcall(yawCtrl.getAngle)
-      local okP, curP = pcall(pitchCtrl.getAngle)
-      state.curYaw   = (okY and type(curY) == "number") and curY or state.cmdYaw
-      state.curPitch = (okP and type(curP) == "number") and curP or state.cmdPitch
-
-      if wantFire and state.armed then
-        local errY = math.abs(angleDiff(rawYaw, state.curYaw))
-        local errP = math.abs(rawPitch - state.curPitch)
-        if errY <= AIM_TOL_DEG and errP <= AIM_TOL_DEG then
-          openFire()
-          state.firing = true
-        else
-          ceaseFire()
-          state.firing = false
-        end
-      else
+      local shouldFire = (wantFire and state.armed)
+      if shouldFire and not state.firing then
+        openFire()
+        state.firing = true
+      elseif not shouldFire and state.firing then
         ceaseFire()
         state.firing = false
       end
     else
-      ceaseFire()
-      state.firing = false
+      if state.firing then
+        ceaseFire()
+        state.firing = false
+      end
+      sleep(0.10)
     end
 
-    -- Diagnostic log (5 Hz)
-    if tick <= 800 and tick % 4 == 0 then
+    -- Full diagnostic log (every 2 ticks = 5 Hz, up to 1000 ticks!)
+    if tick <= 1000 and tick % 2 == 0 then
+      local rPlCnt = 0
+      for _ in pairs(state.radarTracks) do rPlCnt = rPlCnt + 1 end
       local tStr = "none"
       if aimTarget then
-        tStr = string.format("%s@(%.1f,%.1f,%.1f) v=(%+.1f,%+.1f,%+.1f) d=%.1f",
+        tStr = string.format("%s@(%.1f,%.1f,%.1f) v=(%+.1f,%+.1f,%+.1f) d=%.1f | est=(%.1f,%.1f,%.1f)",
           aimTarget.name or ("R:" .. tostring(aimTarget.id):sub(1, 6)),
           aimTarget.x, aimTarget.y, aimTarget.z,
-          aimTarget.vx, aimTarget.vy, aimTarget.vz, aimTarget.dist or 0)
+          aimTarget.vx, aimTarget.vy, aimTarget.vz, aimTarget.dist or 0,
+          dbgEx, dbgEy, dbgEz)
       end
       logLine(string.format(
-        "t=%03d dt=%.2f %-12s arm=%s fire=%s | Y=%.1f P=%.1f | lScans=%d | %s",
+        "%04d %.2f %-12s %s %s | Y=%5.1f P=%+5.1f tk=%4.1f ld=%.2f | %s | lS=%d rP=%d",
         tick, loopDt, state.mode, state.armed and "1" or "0", state.firing and "1" or "0",
-        state.cmdYaw, state.cmdPitch, state.lidarScans, tStr
+        state.cmdYaw, state.cmdPitch, dbgTicks, dbgLead, tStr, state.lidarScans, rPlCnt
       ))
     end
 
     -- UI (2 Hz)
-    if tick % 10 == 0 then
+    if tick % 5 == 0 then
       term.clear()
       term.setCursorPos(1, 1)
-      print("=== HYBRID TURRET v6 (SNIPER CBC) ===")
+      print("=== HYBRID TURRET v7 (10Hz CBC) ===")
       print(("Safety: %-6s | Mode: %s"):format(state.armed and "ARMED" or "SAFE", state.mode))
-      print(("Lidars: %d | V0: %.1f b/t | WL: %d"):format(#lidars, MUZZLE_BPT, whitelistCount()))
+      print(("dt: %.2fs | V0: %.1f b/t | WL: %d"):format(loopDt, MUZZLE_BPT, whitelistCount()))
       print(("Mount: %.1f, %.1f, %.1f | P:%+.0f"):format(turretPos.x, turretPos.y, turretPos.z, PITCH_SIGN))
       print("-----------------------------------")
       if aimTarget then
@@ -569,8 +579,6 @@ local function controlLoop()
       print("Info: " .. state.lastMsg:sub(1, 38))
       print("[F]Arm [W]WL [-/=]V0 [Up/Dn]Y [X]Off")
     end
-
-    sleep(0.05)
   end
 end
 
