@@ -14,10 +14,11 @@
 --   Signal 5 : Aviation Radar (Plane Radar, forward)
 --
 -- CLI Usage:
---   turret                 -- run turret
---   turret add <nickname>  -- add player to whitelist
---   turret del <nickname>  -- remove player from whitelist
---   turret list            -- show whitelist
+--   turret                   -- run turret
+--   turret pos <x> <y> <z>   -- save turret cannon mount coords (if no radar)
+--   turret add <nickname>    -- add player to whitelist
+--   turret del <nickname>    -- remove player from whitelist
+--   turret list              -- show whitelist
 --
 -- In-Run Controls:
 --   [F] Toggle SAFE / ARMED (fire enable)
@@ -46,6 +47,7 @@ local MIN_PITCH_DEG   = -45.0
 local MAX_PITCH_DEG   = 75.0
 local LIDAR_TTL       = 1.4  -- seconds a Lidar player lock stays fresh
 local WHITELIST_FILE  = "whitelist.txt"
+local POS_FILE        = "turret_pos.txt"
 
 -- ---------- Whitelist Management ----------
 local whitelist = {} -- lower(name) -> originalName
@@ -88,9 +90,17 @@ end
 
 loadWhitelist()
 
--- Handle CLI subcommands: turret add/del/list
+-- Handle CLI subcommands: turret pos / add / del / list
 local args = { ... }
-if args[1] == "add" and args[2] then
+if args[1] == "pos" and tonumber(args[2]) and tonumber(args[3]) and tonumber(args[4]) then
+  local f = fs.open(POS_FILE, "w")
+  if f then
+    f.writeLine(string.format("%s %s %s", args[2], args[3], args[4]))
+    f.close()
+  end
+  print(("Saved turret pos: X=%s Y=%s Z=%s"):format(args[2], args[3], args[4]))
+  return
+elseif args[1] == "add" and args[2] then
   whitelist[string.lower(args[2])] = args[2]
   saveWhitelist()
   print("Added to whitelist: " .. args[2])
@@ -124,8 +134,22 @@ if not cee then
   error("Missing 'cee' API (Electrical Computer required).")
 end
 
-local fireCtrl = cee.hasPeripheral(FIRE_PIN) and cee.getPeripheral(FIRE_PIN) or nil
-local radar    = cee.hasPeripheral(RADAR_PIN) and cee.getPeripheral(RADAR_PIN) or nil
+local fireCtrl = (cee.hasPeripheral(FIRE_PIN) and cee.getPeripheral(FIRE_PIN))
+              or peripheral.find("create_radar:fire_controller")
+
+-- Auto-detect Aviation Radar on RADAR_PIN or any other pin 1..11
+local radar = cee.hasPeripheral(RADAR_PIN) and cee.getPeripheral(RADAR_PIN) or nil
+if not radar then
+  for pin = 1, 11 do
+    if cee.hasPeripheral(pin) then
+      local p = cee.getPeripheral(pin)
+      if p and p.getTracks then
+        radar = p
+        break
+      end
+    end
+  end
+end
 
 local lidars = {}
 for _, pin in ipairs(LIDAR_PINS) do
@@ -141,8 +165,8 @@ if #lidars == 0 then
   error("No Lidars found on Signal pins 2, 3, 4!")
 end
 
--- Read turret world position automatically from Aviation Radar!
-local turretPos = { x = 0, y = 64, z = 0 }
+-- Read turret world position: 1) Aviation Radar, 2) saved turret_pos.txt, 3) GPS
+local turretPos = nil
 if radar and radar.getPosition then
   local okP, rp = pcall(radar.getPosition)
   if okP and type(rp) == "table" and rp.x then
@@ -152,9 +176,24 @@ if radar and radar.getPosition then
       z = rp.z + MOUNT_OFF_Z,
     }
   end
-elseif gps then
+end
+if not turretPos and fs.exists(POS_FILE) then
+  local f = fs.open(POS_FILE, "r")
+  if f then
+    local line = f.readLine() or ""
+    f.close()
+    local sx, sy, sz = line:match("(%S+)%s+(%S+)%s+(%S+)")
+    if tonumber(sx) and tonumber(sy) and tonumber(sz) then
+      turretPos = { x = tonumber(sx), y = tonumber(sy), z = tonumber(sz) }
+    end
+  end
+end
+if not turretPos and gps then
   local gx, gy, gz = gps.locate(1.0)
   if gx then turretPos = { x = gx, y = gy + 1.0, z = gz } end
+end
+if not turretPos then
+  turretPos = { x = 0, y = 4, z = 0 }
 end
 
 local function ceaseFire()
